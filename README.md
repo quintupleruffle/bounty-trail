@@ -25,6 +25,6 @@ c++ -std=c++17 -Wall -Wextra -pedantic main.cpp -o bounty-trail
 
 That creates `.data/demo-program.md` with a few sections I can fill in. The journal stays on my computer.
 
-## Keeping research private
+## Local journals
 
-I'll keep real captures, credentials, and program notes in `.data/`, which Git ignores. Anything I put in the public repo will be synthetic. I'll also check a program's current scope and rules before doing live testing.
+The `init` command puts journals in `.data/`. Git ignores that folder, so those files don't get included in a normal commit. There's no live testing in this version.
