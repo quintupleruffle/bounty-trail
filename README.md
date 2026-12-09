@@ -12,7 +12,7 @@ This is my attempt to explore that idea on a smaller scale. I want to see whethe
 - Keep program scope and testing limits with the research so they don't get lost during a handoff.
 - Eventually bring in route observations from my [HAR Route Map](https://github.com/quintupleruffle/har-route-map) project.
 
-For now, it only starts a local journal. The shared record, coverage view, and agent handoffs are still ideas I'm working toward. It doesn't send requests to a target or tell me that I've found a vulnerability. I'm using ARTEX as inspiration for the research problem; this isn't a fork or a copy of its code.
+For now, it starts a local journal and lets me add observations to it. The shared record, coverage view, and agent handoffs are still ideas I'm working toward. It doesn't send requests to a target or tell me that I've found a vulnerability. I'm using ARTEX as inspiration for the research problem; this isn't a fork or a copy of its code.
 
 ## Try the first command
 
@@ -21,9 +21,10 @@ I'm writing this in C++17. From the repository folder:
 ```sh
 c++ -std=c++17 -Wall -Wextra -pedantic main.cpp -o bounty-trail
 ./bounty-trail init demo-program
+./bounty-trail observe demo-program "The export page called a separate API route"
 ```
 
-That creates `.data/demo-program.md` with a few sections I can fill in. The journal stays on my computer.
+That creates `.data/demo-program.md` and adds the note under Observations.
 
 ## Local journals
 
