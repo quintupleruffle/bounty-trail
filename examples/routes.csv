@@ -1,0 +1,4 @@
+host,method,route,requests,statuses,query_fields,body_fields,auth_seen,id_signal
+demo.example.test,GET,/api/users/{id}/exports,2,"200; 403",format,,yes,yes
+demo.example.test,POST,/api/exports,1,201,,format,yes,no
+other.example.test,GET,/collect,1,204,,,no,no
