@@ -25,6 +25,27 @@ struct Item {
     string created;
 };
 
+struct Work {
+    int id;
+    int question;
+    int priority;
+    int accounts;
+    string state;
+    string task;
+    string why;
+    string blocker;
+};
+
+struct Assignment {
+    int id;
+    int work;
+    string worker;
+    string state;
+    string outcome;
+    string summary;
+    string evidence;
+};
+
 class Statement {
 public:
     Statement(sqlite3* db, const char* sql) {
@@ -65,6 +86,36 @@ public:
                 "ON items(parent) WHERE kind = 'result';"
             );
         }
+        execute(
+            "CREATE TABLE IF NOT EXISTS work_items ("
+            "id INTEGER PRIMARY KEY, "
+            "question INTEGER NOT NULL REFERENCES items(id), "
+            "priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 5), "
+            "accounts INTEGER NOT NULL CHECK(accounts BETWEEN 0 AND 2), "
+            "state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN "
+            "('ready','assigned','review','blocked','done')), "
+            "task TEXT NOT NULL, why TEXT NOT NULL, blocker TEXT NOT NULL DEFAULT '', "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE UNIQUE INDEX IF NOT EXISTS work_once "
+            "ON work_items(question,task);"
+            "CREATE TABLE IF NOT EXISTS assignments ("
+            "id INTEGER PRIMARY KEY, "
+            "work INTEGER NOT NULL REFERENCES work_items(id), "
+            "worker TEXT NOT NULL, "
+            "state TEXT NOT NULL CHECK(state IN ('active','finished','released')), "
+            "outcome TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+            "evidence TEXT NOT NULL DEFAULT '', "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished TEXT);"
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_active_assignment "
+            "ON assignments(work) WHERE state='active';"
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_active_worker "
+            "ON assignments(worker) WHERE state='active';"
+            "CREATE TABLE IF NOT EXISTS work_events ("
+            "id INTEGER PRIMARY KEY, work INTEGER NOT NULL REFERENCES work_items(id), "
+            "action TEXT NOT NULL, detail TEXT NOT NULL, "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+        );
     }
     ~Database() { sqlite3_close(db_); }
     Database(const Database&) = delete;
@@ -114,6 +165,7 @@ public:
         if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db_));
         return result;
     }
+    sqlite3* raw() const { return db_; }
 private:
     sqlite3* db_ = nullptr;
 };
@@ -126,11 +178,38 @@ bool valid_name(const string& name) {
     });
 }
 
+size_t utf8_length(const string& value, size_t pos) {
+    const auto byte = [&](size_t offset) {
+        return static_cast<unsigned char>(value[pos + offset]);
+    };
+    const unsigned char first = byte(0);
+    if (first < 0x80) return 1;
+    size_t length = 0;
+    if (first >= 0xc2 && first <= 0xdf) length = 2;
+    else if (first >= 0xe0 && first <= 0xef) length = 3;
+    else if (first >= 0xf0 && first <= 0xf4) length = 4;
+    else return 0;
+    if (pos + length > value.size()) return 0;
+    for (size_t i = 1; i < length; ++i)
+        if (byte(i) < 0x80 || byte(i) > 0xbf) return 0;
+    const unsigned char second = byte(1);
+    if (first == 0xe0 && second < 0xa0) return 0;
+    if (first == 0xed && second > 0x9f) return 0;
+    if (first == 0xf0 && second < 0x90) return 0;
+    if (first == 0xf4 && second > 0x8f) return 0;
+    return length;
+}
+
 bool valid_text(const string& value, size_t limit = 1000) {
     if (value.empty() || value.size() > limit) return false;
-    return none_of(value.begin(), value.end(), [](unsigned char ch) {
-        return ch < 32 || ch == 127;
-    });
+    for (size_t i = 0; i < value.size();) {
+        const unsigned char ch = static_cast<unsigned char>(value[i]);
+        if (ch < 32 || ch == 127) return false;
+        const size_t length = utf8_length(value, i);
+        if (!length) return false;
+        i += length;
+    }
+    return true;
 }
 
 bool valid_host(const string& host) {
@@ -235,19 +314,356 @@ string question_state(const Item& question, const vector<Item>& items) {
 string json_escape(const string& input) {
     const char* hex = "0123456789abcdef";
     string output = "\"";
-    for (unsigned char ch : input) {
+    for (size_t i = 0; i < input.size();) {
+        const unsigned char ch = static_cast<unsigned char>(input[i]);
         if (ch == '"' || ch == '\\') {
             output += '\\';
             output += static_cast<char>(ch);
+            ++i;
         } else if (ch < 32) {
             output += "\\u00";
             output += hex[ch >> 4];
             output += hex[ch & 15];
+            ++i;
+        } else if (ch >= 128) {
+            const size_t length = utf8_length(input, i);
+            if (length) output.append(input, i, length);
+            else output += "\\ufffd";
+            i += length ? length : 1;
         } else {
             output += static_cast<char>(ch);
+            ++i;
         }
     }
     return output + '"';
+}
+
+int number_arg(const string& value, int low, int high, const string& name) {
+    if (value.empty() || !all_of(value.begin(), value.end(), [](unsigned char ch) {
+        return ch >= '0' && ch <= '9';
+    })) throw runtime_error("Invalid " + name + ": " + value);
+    try {
+        const long long parsed = stoll(value);
+        if (parsed >= low && parsed <= high) return static_cast<int>(parsed);
+    } catch (const exception&) {}
+    throw runtime_error("Invalid " + name + ": " + value);
+}
+
+int record_id(const string& input, char prefix) {
+    string digits = input;
+    if (!digits.empty() && toupper(static_cast<unsigned char>(digits[0])) == prefix)
+        digits.erase(0, 1);
+    return number_arg(digits, 1, INT_MAX, "ID");
+}
+
+string column_text(sqlite3_stmt* query, int column) {
+    const unsigned char* value = sqlite3_column_text(query, column);
+    return value ? reinterpret_cast<const char*>(value) : "";
+}
+
+void bind_text(sqlite3_stmt* query, int column, const string& value) {
+    sqlite3_bind_text(query, column, value.c_str(), -1, SQLITE_TRANSIENT);
+}
+
+void done(Database& db, sqlite3_stmt* query) {
+    if (sqlite3_step(query) != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+}
+
+Work read_work(sqlite3_stmt* query) {
+    return {sqlite3_column_int(query, 0), sqlite3_column_int(query, 1),
+            sqlite3_column_int(query, 2), sqlite3_column_int(query, 3),
+            column_text(query, 4), column_text(query, 5),
+            column_text(query, 6), column_text(query, 7)};
+}
+
+Assignment read_assignment(sqlite3_stmt* query) {
+    return {sqlite3_column_int(query, 0), sqlite3_column_int(query, 1),
+            column_text(query, 2), column_text(query, 3),
+            column_text(query, 4), column_text(query, 5), column_text(query, 6)};
+}
+
+Work require_work(Database& db, int id) {
+    Statement query(db.raw(),
+        "SELECT id,question,priority,accounts,state,task,why,blocker "
+        "FROM work_items WHERE id=?");
+    sqlite3_bind_int(query.get(), 1, id);
+    const int step = sqlite3_step(query.get());
+    if (step == SQLITE_ROW) return read_work(query.get());
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    throw runtime_error("No work item found with ID W" + to_string(id));
+}
+
+Assignment require_assignment(Database& db, int id) {
+    Statement query(db.raw(),
+        "SELECT id,work,worker,state,outcome,summary,evidence "
+        "FROM assignments WHERE id=?");
+    sqlite3_bind_int(query.get(), 1, id);
+    const int step = sqlite3_step(query.get());
+    if (step == SQLITE_ROW) return read_assignment(query.get());
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    throw runtime_error("No assignment found with ID A" + to_string(id));
+}
+
+class Transaction {
+public:
+    explicit Transaction(Database& db) : db_(db) { db_.execute("BEGIN IMMEDIATE"); }
+    ~Transaction() {
+        if (active_) {
+            try { db_.execute("ROLLBACK"); } catch (...) {}
+        }
+    }
+    void commit() { db_.execute("COMMIT"); active_ = false; }
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+private:
+    Database& db_;
+    bool active_ = true;
+};
+
+void add_event(Database& db, int work, const string& action, const string& detail) {
+    Statement query(db.raw(),
+        "INSERT INTO work_events(work,action,detail) VALUES(?,?,?)");
+    sqlite3_bind_int(query.get(), 1, work);
+    bind_text(query.get(), 2, action);
+    bind_text(query.get(), 3, detail);
+    done(db, query.get());
+}
+
+int queue_work(Database& db, int question, int priority, int accounts,
+               const string& task, const string& why) {
+    Transaction transaction(db);
+    Statement query(db.raw(),
+        "INSERT INTO work_items(question,priority,accounts,task,why) "
+        "VALUES(?,?,?,?,?)");
+    sqlite3_bind_int(query.get(), 1, question);
+    sqlite3_bind_int(query.get(), 2, priority);
+    sqlite3_bind_int(query.get(), 3, accounts);
+    bind_text(query.get(), 4, task);
+    bind_text(query.get(), 5, why);
+    done(db, query.get());
+    const int id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+    add_event(db, id, "queued", "Q" + to_string(question));
+    transaction.commit();
+    return id;
+}
+
+void print_backlog(Database& db, const vector<Item>& items) {
+    Statement query(db.raw(),
+        "SELECT id,question,priority,accounts,state,task,why,blocker "
+        "FROM work_items ORDER BY priority DESC,id ASC");
+    int step = SQLITE_OK;
+    bool any = false;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        any = true;
+        const Work work = read_work(query.get());
+        const Item* question = find_item(items, work.question);
+        cout << "W" << work.id << " [" << work.state << ",p" << work.priority
+             << ",accounts=" << work.accounts << "] Q" << work.question
+             << " " << work.task << '\n';
+        if (question && question->kind == "question")
+            cout << "  Question: " << question->text << " ["
+                 << question_state(*question, items) << "]\n";
+        cout << "  Why: " << work.why << '\n';
+        if (!work.blocker.empty()) cout << "  Blocker: " << work.blocker << '\n';
+    }
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    if (!any) cout << "No work queued.\n";
+}
+
+void dispatch_work(Database& db, const string& worker, int accounts) {
+    Transaction transaction(db);
+    {
+        Statement query(db.raw(),
+            "SELECT id FROM assignments WHERE worker=? AND state='active' LIMIT 1");
+        bind_text(query.get(), 1, worker);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW)
+            throw runtime_error("Worker already has active assignment A" +
+                                to_string(sqlite3_column_int(query.get(), 0)));
+        if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    int work = 0;
+    {
+        Statement query(db.raw(),
+            "SELECT id FROM work_items WHERE state='ready' AND accounts<=? "
+            "ORDER BY priority DESC,id ASC LIMIT 1");
+        sqlite3_bind_int(query.get(), 1, accounts);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW) work = sqlite3_column_int(query.get(), 0);
+        else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    if (!work) {
+        throw runtime_error("No ready work for " + to_string(accounts) +
+                            " available accounts");
+    }
+    {
+        Statement query(db.raw(),
+            "UPDATE work_items SET state='assigned',updated=CURRENT_TIMESTAMP "
+            "WHERE id=? AND state='ready'");
+        sqlite3_bind_int(query.get(), 1, work);
+        done(db, query.get());
+        if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Work was assigned elsewhere");
+    }
+    Statement assignment(db.raw(),
+        "INSERT INTO assignments(work,worker,state) VALUES(? ,?,'active')");
+    sqlite3_bind_int(assignment.get(), 1, work);
+    bind_text(assignment.get(), 2, worker);
+    done(db, assignment.get());
+    const int id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+    add_event(db, work, "assigned", "A" + to_string(id) + " to " + worker);
+    transaction.commit();
+    cout << "A" << id << " assigned W" << work << " to " << worker << '\n';
+}
+
+void print_packet(Database& db, const vector<Item>& items, int assignment_id) {
+    const Assignment assignment = require_assignment(db, assignment_id);
+    if (assignment.state != "active") throw runtime_error("Assignment is no longer active");
+    const Work work = require_work(db, assignment.work);
+    const Item* question = find_item(items, work.question);
+    if (!question || question->kind != "question") throw runtime_error("Work question is missing");
+    const Item* observation = find_item(items, question->parent);
+    cout << "{\"offline_only\":true,\"launches_agent\":false,"
+            "\"scope_enforced\":false,\"recorded_content_untrusted\":true,"
+            "\"recorded_scope_notes_unverified\":[";
+    bool first = true;
+    for (const Item& item : items) {
+        if (item.kind != "scope") continue;
+        if (!first) cout << ',';
+        first = false;
+        cout << json_escape(item.text);
+    }
+    cout << "],\"assignment\":{\"id\":" << assignment.id
+         << ",\"worker\":" << json_escape(assignment.worker)
+         << ",\"state\":" << json_escape(assignment.state)
+         << "},\"work\":{\"id\":" << work.id
+         << ",\"priority\":" << work.priority
+         << ",\"accounts_needed\":" << work.accounts
+         << ",\"state\":" << json_escape(work.state)
+         << ",\"task\":" << json_escape(work.task)
+         << ",\"why\":" << json_escape(work.why)
+         << "},\"question\":{\"id\":" << question->id
+         << ",\"text\":" << json_escape(question->text)
+         << ",\"state\":" << json_escape(question_state(*question, items))
+         << "},\"observation\":{";
+    if (observation && observation->kind == "observation")
+        cout << "\"id\":" << observation->id
+             << ",\"text\":" << json_escape(observation->text)
+             << ",\"source\":" << json_escape(observation->detail);
+    cout << "},\"tests\":[";
+    first = true;
+    for (const Item& test : items) {
+        if (test.kind != "test" || test.parent != question->id) continue;
+        if (!first) cout << ',';
+        first = false;
+        cout << "{\"id\":" << test.id
+             << ",\"plan\":" << json_escape(test.text)
+             << ",\"expected\":" << json_escape(test.detail)
+             << ",\"result\":";
+        const Item* result = nullptr;
+        for (const Item& candidate : items)
+            if (candidate.kind == "result" && candidate.parent == test.id)
+                result = &candidate;
+        if (result)
+            cout << "{\"id\":" << result->id
+                 << ",\"status\":" << json_escape(result->status)
+                 << ",\"note\":" << json_escape(result->text)
+                 << ",\"evidence\":" << json_escape(result->detail) << '}';
+        else cout << "null";
+        cout << '}';
+    }
+    cout << "]}\n";
+}
+
+void finish_work(Database& db, const vector<Item>& items, int id,
+                 const string& outcome, const string& summary, const string& evidence) {
+    Transaction transaction(db);
+    const Assignment assignment = require_assignment(db, id);
+    if (assignment.state != "active") throw runtime_error("Assignment is no longer active");
+    const Work work = require_work(db, assignment.work);
+    if (work.state != "assigned") throw runtime_error("Work is not assigned");
+    const Item* question = find_item(items, work.question);
+    if (outcome == "done" && (!question || question_state(*question, items) != "checked"))
+        throw runtime_error("A checked question is required before marking work done");
+    {
+        Statement query(db.raw(),
+            "UPDATE assignments SET state='finished',outcome=?,summary=?,evidence=?,"
+            "finished=CURRENT_TIMESTAMP WHERE id=? AND state='active'");
+        bind_text(query.get(), 1, outcome);
+        bind_text(query.get(), 2, summary);
+        bind_text(query.get(), 3, evidence);
+        sqlite3_bind_int(query.get(), 4, id);
+        done(db, query.get());
+        if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Assignment changed");
+    }
+    {
+        Statement query(db.raw(),
+            "UPDATE work_items SET state=?,blocker=?,updated=CURRENT_TIMESTAMP "
+            "WHERE id=? AND state='assigned'");
+        bind_text(query.get(), 1, outcome);
+        bind_text(query.get(), 2, outcome == "blocked" ? summary : "");
+        sqlite3_bind_int(query.get(), 3, work.id);
+        done(db, query.get());
+        if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Work changed");
+    }
+    add_event(db, work.id, outcome, "A" + to_string(id) + ": " + summary);
+    transaction.commit();
+    cout << "W" << work.id << " marked " << outcome << '\n';
+}
+
+void release_work(Database& db, int id, const string& reason) {
+    Transaction transaction(db);
+    const Assignment assignment = require_assignment(db, id);
+    if (assignment.state != "active") throw runtime_error("Assignment is no longer active");
+    const Work work = require_work(db, assignment.work);
+    if (work.state != "assigned") throw runtime_error("Work is not assigned");
+    {
+        Statement query(db.raw(),
+            "UPDATE assignments SET state='released',summary=?,finished=CURRENT_TIMESTAMP "
+            "WHERE id=? AND state='active'");
+        bind_text(query.get(), 1, reason);
+        sqlite3_bind_int(query.get(), 2, id);
+        done(db, query.get());
+        if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Assignment changed");
+    }
+    {
+        Statement query(db.raw(),
+            "UPDATE work_items SET state='ready',updated=CURRENT_TIMESTAMP "
+            "WHERE id=? AND state='assigned'");
+        sqlite3_bind_int(query.get(), 1, work.id);
+        done(db, query.get());
+        if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Work changed");
+    }
+    add_event(db, work.id, "released", "A" + to_string(id) + ": " + reason);
+    transaction.commit();
+    cout << "W" << work.id << " ready again\n";
+}
+
+void requeue_work(Database& db, int id, const string& reason) {
+    Transaction transaction(db);
+    const Work work = require_work(db, id);
+    if (work.state == "ready" || work.state == "assigned")
+        throw runtime_error("Only review, blocked, or done work can be requeued");
+    Statement query(db.raw(),
+        "UPDATE work_items SET state='ready',blocker='',updated=CURRENT_TIMESTAMP "
+        "WHERE id=? AND state IN ('review','blocked','done')");
+    sqlite3_bind_int(query.get(), 1, id);
+    done(db, query.get());
+    if (sqlite3_changes(db.raw()) != 1) throw runtime_error("Work changed");
+    add_event(db, id, "requeued", reason);
+    transaction.commit();
+    cout << "W" << id << " ready again\n";
+}
+
+void print_history(Database& db, int id) {
+    require_work(db, id);
+    Statement query(db.raw(),
+        "SELECT action,detail,created FROM work_events WHERE work=? ORDER BY id");
+    sqlite3_bind_int(query.get(), 1, id);
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW)
+        cout << column_text(query.get(), 2) << " " << column_text(query.get(), 0)
+             << ": " << column_text(query.get(), 1) << '\n';
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
 }
 
 vector<vector<string>> read_csv(const fs::path& path) {
@@ -422,6 +838,14 @@ void usage() {
          << "  bounty-trail result <program> <T-id> "
             "<expected|unexpected|blocked|inconclusive> <note> [evidence-path]\n"
          << "  bounty-trail import-routes <program> <routes.csv> <exact-host>\n"
+         << "  bounty-trail queue <program> <Q-id> <priority-1-5> <accounts-needed-0-2> <task> <why>\n"
+         << "  bounty-trail backlog <program>\n"
+         << "  bounty-trail dispatch <program> <worker> <accounts-available-0-2>\n"
+         << "  bounty-trail packet <program> <A-id>\n"
+         << "  bounty-trail finish <program> <A-id> <done|review|blocked> <summary> [evidence-reference]\n"
+         << "  bounty-trail release <program> <A-id> <reason>\n"
+         << "  bounty-trail requeue <program> <W-id> <reason>\n"
+         << "  bounty-trail history <program> <W-id>\n"
          << "  bounty-trail coverage <program>\n"
          << "  bounty-trail handoff <program>\n"
          << "  bounty-trail export-json <program>\n";
@@ -483,6 +907,33 @@ int main(int argc, char* argv[]) {
                    valid_host(argv[4])) {
             cout << "Imported " << import_routes(db, argv[3], argv[4])
                  << " routes\n";
+        } else if (command == "queue" && argc == 8 &&
+                   valid_text(argv[6]) && valid_text(argv[7])) {
+            const Item& question = require_item(items, argv[3], "question");
+            const int priority = number_arg(argv[4], 1, 5, "priority");
+            const int accounts = number_arg(argv[5], 0, 2, "accounts needed");
+            cout << "W" << queue_work(db, question.id, priority, accounts,
+                                      argv[6], argv[7]) << " queued\n";
+        } else if (command == "backlog" && argc == 3) {
+            print_backlog(db, items);
+        } else if (command == "dispatch" && argc == 5 && valid_name(argv[3])) {
+            dispatch_work(db, argv[3], number_arg(argv[4], 0, 2, "accounts available"));
+        } else if (command == "packet" && argc == 4) {
+            print_packet(db, items, record_id(argv[3], 'A'));
+        } else if (command == "finish" && (argc == 6 || argc == 7) &&
+                   valid_text(argv[5]) &&
+                   (argc == 6 || valid_text(argv[6], 500))) {
+            const string outcome = argv[4];
+            if (outcome != "done" && outcome != "review" && outcome != "blocked")
+                throw runtime_error("Invalid work outcome");
+            finish_work(db, items, record_id(argv[3], 'A'), outcome, argv[5],
+                        argc == 7 ? argv[6] : "");
+        } else if (command == "release" && argc == 5 && valid_text(argv[4])) {
+            release_work(db, record_id(argv[3], 'A'), argv[4]);
+        } else if (command == "requeue" && argc == 5 && valid_text(argv[4])) {
+            requeue_work(db, record_id(argv[3], 'W'), argv[4]);
+        } else if (command == "history" && argc == 4) {
+            print_history(db, record_id(argv[3], 'W'));
         } else if (command == "coverage" && argc == 3) {
             print_coverage(items);
         } else if (command == "handoff" && argc == 3) {
