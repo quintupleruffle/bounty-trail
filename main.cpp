@@ -1,8 +1,10 @@
 #include <sqlite3.h>
+#include "scope_gate.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -115,6 +117,27 @@ public:
             "id INTEGER PRIMARY KEY, work INTEGER NOT NULL REFERENCES work_items(id), "
             "action TEXT NOT NULL, detail TEXT NOT NULL, "
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS scope_rules ("
+            "id INTEGER PRIMARY KEY, effect TEXT NOT NULL, origin TEXT NOT NULL, "
+            "path_prefix TEXT NOT NULL, methods TEXT NOT NULL, source TEXT NOT NULL, "
+            "reviewed_on TEXT NOT NULL, expires_on TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS scope_policy_meta ("
+            "id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL DEFAULT 0, "
+            "imported_at TEXT);"
+            "INSERT OR IGNORE INTO scope_policy_meta(id,version) VALUES(1,0);"
+            "CREATE TABLE IF NOT EXISTS observed_assets ("
+            "id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN "
+            "('host','route','repository','other')), locator TEXT NOT NULL, "
+            "source TEXT NOT NULL, first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "UNIQUE(kind,locator));"
+            "CREATE TABLE IF NOT EXISTS asset_sources ("
+            "asset INTEGER NOT NULL REFERENCES observed_assets(id), "
+            "source TEXT NOT NULL, first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY(asset,source));"
+            "INSERT OR IGNORE INTO asset_sources(asset,source) "
+            "SELECT id,source FROM observed_assets;"
         );
     }
     ~Database() { sqlite3_close(db_); }
@@ -697,7 +720,9 @@ vector<vector<string>> read_csv(const fs::path& path) {
             rows.push_back(row);
             row.clear();
             if (rows.size() > 10001) throw runtime_error("CSV has too many rows");
-        } else if (ch != '\r') {
+        } else if (ch == '\r' && i + 1 < data.size() && data[i + 1] == '\n') {
+            continue;
+        } else {
             cell += ch;
         }
     }
@@ -707,6 +732,165 @@ vector<vector<string>> read_csv(const fs::path& path) {
         rows.push_back(row);
     }
     return rows;
+}
+
+int save_asset(Database& db, const string& kind, const string& locator,
+               const string& source) {
+    db.execute("SAVEPOINT asset_write");
+    try {
+        {
+            Statement insert(db.raw(),
+                "INSERT INTO observed_assets(kind,locator,source) VALUES(?,?,?) "
+                "ON CONFLICT(kind,locator) DO UPDATE SET last_seen=CURRENT_TIMESTAMP");
+            bind_text(insert.get(), 1, kind);
+            bind_text(insert.get(), 2, locator);
+            bind_text(insert.get(), 3, source);
+            done(db, insert.get());
+        }
+        int id = 0;
+        {
+            Statement select(db.raw(),
+                "SELECT id FROM observed_assets WHERE kind=? AND locator=?");
+            bind_text(select.get(), 1, kind);
+            bind_text(select.get(), 2, locator);
+            if (sqlite3_step(select.get()) != SQLITE_ROW)
+                throw runtime_error("Could not read observed asset");
+            id = sqlite3_column_int(select.get(), 0);
+        }
+        {
+            Statement insert(db.raw(),
+                "INSERT INTO asset_sources(asset,source) VALUES(?,?) "
+                "ON CONFLICT(asset,source) DO UPDATE SET last_seen=CURRENT_TIMESTAMP");
+            sqlite3_bind_int(insert.get(), 1, id);
+            bind_text(insert.get(), 2, source);
+            done(db, insert.get());
+        }
+        db.execute("RELEASE asset_write");
+        return id;
+    } catch (...) {
+        db.execute("ROLLBACK TO asset_write");
+        db.execute("RELEASE asset_write");
+        throw;
+    }
+}
+
+void print_assets(Database& db) {
+    Statement query(db.raw(),
+        "SELECT a.id,a.kind,a.locator,"
+        "(SELECT group_concat(source,'; ') FROM asset_sources WHERE asset=a.id) "
+        "FROM observed_assets a ORDER BY a.id");
+    int step = SQLITE_OK;
+    bool any = false;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        any = true;
+        cout << "X" << sqlite3_column_int(query.get(), 0) << " [observed:"
+             << column_text(query.get(), 1) << "] " << column_text(query.get(), 2)
+             << " (sources: " << column_text(query.get(), 3) << ")\n";
+    }
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    if (!any) cout << "No observed assets.\n";
+}
+
+vector<ScopeRule> load_scope_rules(Database& db) {
+    Statement query(db.raw(),
+        "SELECT id,effect,origin,path_prefix,methods,source,reviewed_on,expires_on "
+        "FROM scope_rules ORDER BY id");
+    vector<ScopeRule> rules;
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW)
+        rules.push_back({sqlite3_column_int(query.get(), 0),
+                         column_text(query.get(), 1), column_text(query.get(), 2),
+                         column_text(query.get(), 3), column_text(query.get(), 4),
+                         column_text(query.get(), 5), column_text(query.get(), 6),
+                         column_text(query.get(), 7)});
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    return rules;
+}
+
+int scope_policy_version(Database& db) {
+    Statement query(db.raw(), "SELECT version FROM scope_policy_meta WHERE id=1");
+    if (sqlite3_step(query.get()) != SQLITE_ROW)
+        throw runtime_error("Scope policy metadata is missing");
+    return sqlite3_column_int(query.get(), 0);
+}
+
+int import_scope_policy(Database& db, const fs::path& path) {
+    const auto rows = read_csv(path);
+    const vector<string> header = {"effect", "origin", "path_prefix", "methods",
+                                   "source", "reviewed_on", "expires_on"};
+    if (rows.size() < 2 || rows[0] != header)
+        throw runtime_error("Scope CSV needs the exact 7-column header and at least one rule");
+    vector<ScopeRule> rules;
+    for (size_t i = 1; i < rows.size(); ++i) {
+        if (rows[i].size() != header.size())
+            throw runtime_error("Invalid scope CSV row " + to_string(i + 1));
+        for (const string& value : rows[i])
+            if (!valid_text(value, 500))
+                throw runtime_error("Invalid scope CSV text on row " + to_string(i + 1));
+        ScopeRule rule{0, rows[i][0], rows[i][1], rows[i][2], rows[i][3],
+                       rows[i][4], rows[i][5], rows[i][6]};
+        validate_scope_rule(rule);
+        rules.push_back(rule);
+    }
+    Transaction transaction(db);
+    db.execute("DELETE FROM scope_rules");
+    for (const ScopeRule& rule : rules) {
+        Statement query(db.raw(),
+            "INSERT INTO scope_rules(effect,origin,path_prefix,methods,source,"
+            "reviewed_on,expires_on) VALUES(?,?,?,?,?,?,?)");
+        bind_text(query.get(), 1, rule.effect);
+        bind_text(query.get(), 2, rule.origin);
+        bind_text(query.get(), 3, rule.path_prefix);
+        bind_text(query.get(), 4, rule.methods);
+        bind_text(query.get(), 5, rule.source);
+        bind_text(query.get(), 6, rule.reviewed_on);
+        bind_text(query.get(), 7, rule.expires_on);
+        done(db, query.get());
+    }
+    db.execute("UPDATE scope_policy_meta SET version=version+1,"
+               "imported_at=CURRENT_TIMESTAMP WHERE id=1");
+    transaction.commit();
+    return static_cast<int>(rules.size());
+}
+
+string today_local() {
+    const time_t now = time(nullptr);
+    const tm* local = localtime(&now);
+    if (!local) throw runtime_error("Could not read local date");
+    char date[11];
+    if (strftime(date, sizeof(date), "%Y-%m-%d", local) == 0)
+        throw runtime_error("Could not format local date");
+    return date;
+}
+
+bool print_scope_check(Database& db, const string& method, const string& url) {
+    const vector<ScopeRule> rules = load_scope_rules(db);
+    ScopeDecision decision{false, "invalid target", 0};
+    try {
+        const ScopeTarget target = parse_scope_target(method, url);
+        decision = evaluate_scope(rules, target, today_local());
+    } catch (const exception& error) {
+        decision.reason = error.what();
+    }
+    cout << "{\"allowed\":" << (decision.allowed ? "true" : "false")
+         << ",\"reason\":" << json_escape(decision.reason)
+         << ",\"policy_version\":" << scope_policy_version(db)
+         << ",\"rule\":";
+    const ScopeRule* matched = nullptr;
+    for (const ScopeRule& rule : rules)
+        if (rule.id == decision.rule_id) matched = &rule;
+    if (matched) {
+        cout << "{\"id\":" << matched->id
+             << ",\"effect\":" << json_escape(matched->effect)
+             << ",\"origin\":" << json_escape(matched->origin)
+             << ",\"path_prefix\":" << json_escape(matched->path_prefix)
+             << ",\"methods\":" << json_escape(matched->methods)
+             << ",\"source\":" << json_escape(matched->source)
+             << ",\"reviewed_on\":" << json_escape(matched->reviewed_on)
+             << ",\"expires_on\":" << json_escape(matched->expires_on) << '}';
+    } else cout << "null";
+    cout << ",\"network_request_sent\":false}\n";
+    return decision.allowed;
 }
 
 int import_routes(Database& db, const fs::path& path, const string& host) {
@@ -731,6 +915,7 @@ int import_routes(Database& db, const fs::path& path, const string& host) {
                                 row[columns["route"]];
             const string detail = "HAR Route Map; statuses: " + row[columns["statuses"]];
             if (!valid_text(text) || !valid_text(detail)) continue;
+            save_asset(db, "route", text, "HAR Route Map");
             bool duplicate = false;
             for (const Item& item : existing)
                 if (item.kind == "observation" && item.text == text &&
@@ -838,6 +1023,10 @@ void usage() {
          << "  bounty-trail result <program> <T-id> "
             "<expected|unexpected|blocked|inconclusive> <note> [evidence-path]\n"
          << "  bounty-trail import-routes <program> <routes.csv> <exact-host>\n"
+         << "  bounty-trail scope-import <program> <policy.csv>\n"
+         << "  bounty-trail scope-check <program> <METHOD> <http(s)-url>\n"
+         << "  bounty-trail asset-add <program> <host|route|repository|other> <locator> <source>\n"
+         << "  bounty-trail assets <program>\n"
          << "  bounty-trail queue <program> <Q-id> <priority-1-5> <accounts-needed-0-2> <task> <why>\n"
          << "  bounty-trail backlog <program>\n"
          << "  bounty-trail dispatch <program> <worker> <accounts-available-0-2>\n"
@@ -907,6 +1096,20 @@ int main(int argc, char* argv[]) {
                    valid_host(argv[4])) {
             cout << "Imported " << import_routes(db, argv[3], argv[4])
                  << " routes\n";
+        } else if (command == "scope-import" && argc == 4) {
+            cout << "Imported " << import_scope_policy(db, argv[3])
+                 << " scope rules\n";
+        } else if (command == "scope-check" && argc == 5) {
+            return print_scope_check(db, argv[3], argv[4]) ? 0 : 2;
+        } else if (command == "asset-add" && argc == 6 &&
+                   valid_text(argv[4]) && valid_text(argv[5], 500)) {
+            const string kind = argv[3];
+            if (kind != "host" && kind != "route" && kind != "repository" &&
+                kind != "other") throw runtime_error("Invalid asset kind");
+            cout << "X" << save_asset(db, kind, argv[4], argv[5])
+                 << " observed\n";
+        } else if (command == "assets" && argc == 3) {
+            print_assets(db);
         } else if (command == "queue" && argc == 8 &&
                    valid_text(argv[6]) && valid_text(argv[7])) {
             const Item& question = require_item(items, argv[3], "question");

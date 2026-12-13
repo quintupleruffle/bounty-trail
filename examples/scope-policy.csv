@@ -1,0 +1,3 @@
+effect,origin,path_prefix,methods,source,reviewed_on,expires_on
+allow,https://demo.example.test,/,GET|HEAD,Synthetic program brief,2026-12-12,2099-12-31
+deny,https://demo.example.test,/admin,GET|HEAD,Synthetic program brief,2026-12-12,2099-12-31

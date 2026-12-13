@@ -52,6 +52,26 @@ I use `finish` to mark an assignment `done`, `review`, or `blocked`. `done` only
 ./bounty-trail history demo W1
 ~~~
 
+## Scope and observed assets
+
+I don't want a route I saw in a browser capture to turn into permission to test it. `scope-import` loads a CSV I put together from a program's brief. Each row has an allow or deny decision, an origin, a path prefix, the methods, the source I checked, and review and expiration dates. The example is made up:
+
+~~~sh
+./bounty-trail scope-import demo examples/scope-policy.csv
+./bounty-trail scope-check demo GET https://demo.example.test/api/users/123/exports
+~~~
+
+`scope-check` prints a JSON decision and never sends the request. Malformed URLs get denied JSON too. A matched rule includes its source and review dates in the decision, and the policy version goes up with each successful import. A failed import leaves the previous version in place. A matching deny rule takes priority. A missing or expired policy or an unknown target gets denied. I still have to review the actual program brief myself before importing a real policy, since the CSV is only as accurate as what I put in it.
+
+The asset list is separate from that policy. HAR Route Map imports add routes I've observed, and I can add another lead myself:
+
+~~~sh
+./bounty-trail asset-add demo repository example/test-repo "manual research"
+./bounty-trail assets demo
+~~~
+
+An observed asset isn't automatically approved to test. The list gives me a place to track leads beyond browser routes, including repositories and other things I find later. Adding the same kind and locator again updates `last_seen` and keeps each source I entered.
+
 ## Routes from HAR Route Map
 
 My [HAR Route Map](https://github.com/quintupleruffle/har-route-map) project can produce a CSV of routes observed in a browser capture. Bounty Trail imports routes for one exact host at a time:
@@ -60,10 +80,10 @@ My [HAR Route Map](https://github.com/quintupleruffle/har-route-map) project can
 ./bounty-trail import-routes demo examples/routes.csv demo.example.test
 ~~~
 
-Importing the same CSV twice won't duplicate those route observations. A route or ID-like path is still just a starting point for research; it doesn't establish a security issue.
+Importing the same CSV twice won't duplicate those route observations. Imported routes also show up in `assets` as observed leads. A route or ID-like path is still just a starting point for research; it doesn't establish a security issue.
 
 ## Local data and limits
 
-Project records live in `.data/<name>.db`, which Git ignores. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The `scope` command records a rule or policy note, but it does not enforce scope for other tools. The dispatcher doesn't start an agent or send network requests either. I still need a real scope check before using this for live testing.
+Project records live in `.data/<name>.db`, which Git ignores. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. The offline checker still isn't a live network gate. I need to put it in front of every request and redirect, with network controls behind it, before using agents for live testing.
 
 The database can hold sensitive research notes. Handoff and JSON export print those notes to standard output, so their output needs the same care as the database. The public repository contains code and synthetic examples only.

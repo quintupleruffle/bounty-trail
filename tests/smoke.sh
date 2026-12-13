@@ -185,6 +185,132 @@ assert db.execute("SELECT COUNT(*) FROM work_items").fetchone()[0] == 1
 assert db.execute("SELECT COUNT(*) FROM work_events").fetchone()[0] == 1
 PY
 
+"$root/bounty-trail" init policy
+if "$root/bounty-trail" scope-check policy GET https://app.example.test/api/status > "$tmp/no_policy.json"; then
+    echo "scope check allowed a target without a policy" >&2
+    exit 1
+fi
+python3 - "$tmp/no_policy.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["allowed"] is False
+PY
+
+cat > "$tmp/scope.csv" <<'CSV'
+effect,origin,path_prefix,methods,source,reviewed_on,expires_on
+allow,https://app.example.test,/api,GET|POST,https://program.example.test/rules,2026-12-12,2099-12-31
+allow,https://*.example.test,/public,GET,https://program.example.test/rules,2026-12-12,2099-12-31
+deny,https://app.example.test,/api/admin,GET|POST,https://program.example.test/rules,2026-12-12,2099-12-31
+CSV
+"$root/bounty-trail" scope-import policy "$tmp/scope.csv"
+python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect('.data/policy.db')
+assert db.execute("SELECT version FROM scope_policy_meta WHERE id=1").fetchone()[0] == 1
+PY
+
+scope_allowed() {
+    "$root/bounty-trail" scope-check policy "$1" "$2" > "$tmp/scope-check.json"
+    python3 - "$tmp/scope-check.json" <<'PY'
+import json, sys
+decision = json.load(open(sys.argv[1]))
+assert decision["allowed"] is True
+assert decision["rule"]["source"] == "https://program.example.test/rules"
+assert decision["rule"]["reviewed_on"] == "2026-12-12"
+PY
+}
+
+scope_denied() {
+    if "$root/bounty-trail" scope-check policy "$1" "$2" > "$tmp/scope-check.json" 2> "$tmp/scope-check.err"; then
+        echo "scope check allowed $1 $2" >&2
+        exit 1
+    else
+        status=$?
+    fi
+    test "$status" -eq 2
+    python3 - "$tmp/scope-check.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["allowed"] is False
+PY
+}
+
+scope_invalid() {
+    if "$root/bounty-trail" scope-check policy "$1" "$2" >/dev/null 2>&1; then
+        echo "scope check accepted a malformed target: $2" >&2
+        exit 1
+    fi
+}
+
+scope_allowed GET https://app.example.test/api/status
+scope_allowed POST https://APP.EXAMPLE.TEST:443/api/status
+scope_allowed GET https://sub.example.test/public/info
+scope_denied GET https://app.example.test/api/admin/users
+python3 - "$tmp/scope-check.json" <<'PY'
+import json, sys
+decision = json.load(open(sys.argv[1]))
+assert decision["rule"]["effect"] == "deny"
+assert decision["rule"]["source"] == "https://program.example.test/rules"
+assert decision["rule"]["expires_on"] == "2099-12-31"
+PY
+scope_denied GET https://app.example.test/apix
+scope_denied GET https://example.test/public/info
+scope_denied GET https://notexample.test/public/info
+scope_denied GET https://app.example.test:444/api/status
+scope_denied DELETE https://app.example.test/api/status
+scope_denied GET http://app.example.test/api/status
+scope_invalid GET https://app.example.test/api/../admin
+scope_invalid GET https://app.example.test/api/%2e%2e/admin
+scope_invalid GET https://app.example.test/api/%2fadmin
+
+cat > "$tmp/invalid-scope.csv" <<'CSV'
+effect,origin,path_prefix,methods,source,reviewed_on,expires_on
+allow,https://new.example.test,/,GET,https://program.example.test/rules,2026-12-12,2099-12-31
+maybe,https://bad.example.test,/,GET,https://program.example.test/rules,2026-12-12,2099-12-31
+CSV
+if "$root/bounty-trail" scope-import policy "$tmp/invalid-scope.csv" >/dev/null 2>&1; then
+    echo "malformed policy replaced the last valid one" >&2
+    exit 1
+fi
+scope_allowed GET https://app.example.test/api/status
+scope_denied GET https://new.example.test/
+python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect('.data/policy.db')
+assert db.execute("SELECT version FROM scope_policy_meta WHERE id=1").fetchone()[0] == 1
+PY
+
+printf 'effect,origin,path_prefix,methods,source,reviewed_on,expires_on\nallow,https://examp\rle.test,/,GET,synthetic,2026-12-12,2099-12-31\n' > "$tmp/cr-scope.csv"
+if "$root/bounty-trail" scope-import policy "$tmp/cr-scope.csv" >/dev/null 2>&1; then
+    echo "embedded CR was silently removed from a policy" >&2
+    exit 1
+fi
+scope_allowed GET https://app.example.test/api/status
+
+cat > "$tmp/expired-scope.csv" <<'CSV'
+effect,origin,path_prefix,methods,source,reviewed_on,expires_on
+allow,https://old.example.test,/,GET,https://program.example.test/rules,2020-01-01,2020-01-02
+CSV
+if "$root/bounty-trail" scope-import policy "$tmp/expired-scope.csv" >/dev/null 2>&1; then
+    scope_denied GET https://old.example.test/
+else
+    scope_allowed GET https://app.example.test/api/status
+fi
+
+asset_id=$("$root/bounty-trail" asset-add policy repository https://code.example.test/project "manual note")
+case "$asset_id" in X*) ;; *) echo "asset ID collided with assignment IDs" >&2; exit 1 ;; esac
+"$root/bounty-trail" asset-add policy repository https://code.example.test/project "manual note" >/dev/null
+"$root/bounty-trail" asset-add policy repository https://code.example.test/project "second source" >/dev/null
+test "$("$root/bounty-trail" assets policy | grep -c 'https://code.example.test/project')" -eq 1
+"$root/bounty-trail" assets policy | grep -q 'manual note; second source'
+python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect('.data/policy.db')
+assert db.execute("SELECT COUNT(*) FROM asset_sources").fetchone()[0] == 2
+PY
+"$root/bounty-trail" assets policy | grep -q 'observed'
+"$root/bounty-trail" import-routes policy "$root/examples/routes.csv" demo.example.test >/dev/null
+"$root/bounty-trail" assets policy | grep -q 'demo.example.test/api/users'
+scope_denied GET https://code.example.test/project
+
 mkdir -p .data
 printf '# legacy\n\n## Observations\n\n- An old note\n' > .data/legacy.md
 "$root/bounty-trail" init legacy | grep -q "imported 1 legacy notes"
