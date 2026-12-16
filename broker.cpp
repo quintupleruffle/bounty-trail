@@ -1,0 +1,66 @@
+#include "broker.hpp"
+
+#include <stdexcept>
+
+using namespace std;
+
+namespace {
+
+string target_without_query(const ScopeTarget& target) {
+    return target.scheme + "://" + target.host + ":" + to_string(target.port) +
+           target.path;
+}
+
+}  // namespace
+
+BrokerResult run_broker_action(const BrokerAction& action,
+                               const BrokerContext& context,
+                               const AuditWriter& audit,
+                               const CheckedTransport& transport) {
+    BrokerResult result{false, "action denied", 0, false};
+    ScopeTarget target{};
+    bool parsed = false;
+
+    if (action.assignment_id <= 0 || !context.assignment_active ||
+        context.assignment_id != action.assignment_id) {
+        result.reason = "assignment is not active";
+    } else if (action.worker != context.assigned_worker) {
+        result.reason = "worker does not own assignment";
+    } else if (!context.capability_valid) {
+        result.reason = "worker capability missing or invalid";
+    } else if (action.policy_version <= 0 ||
+               action.policy_version != context.policy_version) {
+        result.reason = "policy version changed";
+    } else if (!context.budget_active || context.requests_remaining <= 0) {
+        result.reason = "request budget is missing or exhausted";
+    } else if (context.rate_remaining <= 0) {
+        result.reason = "rate limit reached";
+    } else if (action.method != "GET" && action.method != "HEAD") {
+        result.reason = "only read requests are supported";
+    } else {
+        try {
+            target = parse_scope_target(action.method, action.url);
+            parsed = true;
+            const ScopeDecision decision = evaluate_scope(context.rules, target,
+                                                          context.today);
+            result.allowed = decision.allowed;
+            result.reason = decision.reason;
+            result.rule_id = decision.rule_id;
+        } catch (const exception&) {
+            result.reason = "invalid target";
+        }
+    }
+
+    const BrokerAudit record{
+        action.assignment_id, action.worker, context.policy_version,
+        action.method.size() <= 16 ? action.method : "<invalid>",
+        parsed ? target_without_query(target) : "<invalid>",
+        result.allowed, result.reason, result.rule_id
+    };
+    audit(record);  // A failed audit stops the action before any transport runs.
+    if (result.allowed) {
+        transport(target);
+        result.transport_called = true;
+    }
+    return result;
+}

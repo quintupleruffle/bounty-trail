@@ -1,0 +1,74 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: run-worker.sh <image@sha256:digest> <packet.json>" >&2
+    exit 1
+fi
+
+image=$1
+packet_input=$2
+image_name=${image%@sha256:*}
+digest=${image##*@sha256:}
+if [ "$image_name" = "$image" ] || [ -z "$image_name" ] ||
+   [ "${#digest}" -ne 64 ]; then
+    echo "worker image needs a pinned sha256 digest" >&2
+    exit 1
+fi
+case "$image_name" in
+    *[!A-Za-z0-9._/:-]* | -* )
+        echo "invalid worker image name" >&2
+        exit 1 ;;
+esac
+case "$digest" in
+    *[!0123456789abcdef]* )
+        echo "invalid worker image digest" >&2
+        exit 1 ;;
+esac
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+packet_dir=$(CDPATH= cd -- "$(dirname -- "$packet_input")" && pwd -P)
+packet_name=$(basename -- "$packet_input")
+case "$packet_name" in
+    '' | *[!A-Za-z0-9._-]* )
+        echo "invalid packet name" >&2
+        exit 1 ;;
+esac
+case "$packet_name" in
+    *.json ) ;;
+    * ) echo "worker packet must be JSON" >&2; exit 1 ;;
+esac
+packet="$packet_dir/$packet_name"
+if [ "$packet_dir" != "$root/.data/packets" ] ||
+   [ ! -f "$packet" ] || [ -L "$packet" ]; then
+    echo "packet must be a regular file in .data/packets" >&2
+    exit 1
+fi
+
+capability="$root/.data/capabilities/${packet_name%.json}.token"
+if [ ! -f "$capability" ] || [ -L "$capability" ]; then
+    echo "private worker capability is missing" >&2
+    exit 1
+fi
+
+socket="$root/.data/bounty-trail-broker.sock"
+if [ ! -S "$socket" ] || [ -L "$socket" ]; then
+    echo "local broker socket is missing" >&2
+    exit 1
+fi
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Docker is needed to run the worker sandbox" >&2
+    exit 1
+fi
+
+exec docker run --rm --pull=never --network=none --read-only \
+    --cap-drop=ALL --security-opt=no-new-privileges \
+    --pids-limit=64 --memory=256m --cpus=1 --user=65534:65534 \
+    --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m \
+    --mount "type=bind,source=$packet,target=/work/packet.json,readonly" \
+    --mount "type=bind,source=$capability,target=/run/bounty-trail/capability,readonly" \
+    --mount "type=bind,source=$socket,target=/run/bounty-trail/broker.sock" \
+    --workdir=/work --env HOME=/tmp \
+    --env BOUNTY_TRAIL_BROKER_SOCKET=/run/bounty-trail/broker.sock \
+    --env BOUNTY_TRAIL_CAPABILITY_FILE=/run/bounty-trail/capability \
+    --entrypoint=/worker "$image" /work/packet.json

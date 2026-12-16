@@ -63,6 +63,8 @@ I don't want a route I saw in a browser capture to turn into permission to test 
 
 `scope-check` prints a JSON decision and never sends the request. Malformed URLs get denied JSON too. A matched rule includes its source and review dates in the decision, and the policy version goes up with each successful import. A failed import leaves the previous version in place. A matching deny rule takes priority. A missing or expired policy or an unknown target gets denied. I still have to review the actual program brief myself before importing a real policy, since the CSV is only as accurate as what I put in it.
 
+For now, I reject encoded paths and treat case variants of excluded paths as excluded too. That can block a valid route, but it avoids assuming every server handles path casing and encoding the same way.
+
 The asset list is separate from that policy. HAR Route Map imports add routes I've observed, and I can add another lead myself:
 
 ~~~sh
@@ -84,6 +86,20 @@ Importing the same CSV twice won't duplicate those route observations. Imported 
 
 ## Local data and limits
 
-Project records live in `.data/<name>.db`, which Git ignores. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. The offline checker still isn't a live network gate. I need to put it in front of every request and redirect, with network controls behind it, before using agents for live testing.
+Project records live in `.data/<name>.db`, which Git ignores. The tool sets `.data` to owner-only access and the database to owner read/write when it opens it. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. The offline checker still isn't a live network gate. I need to put it in front of every request and redirect, with network controls behind it, before using agents for live testing.
 
 The database can hold sensitive research notes. Handoff and JSON export print those notes to standard output, so their output needs the same care as the database. The public repository contains code and synthetic examples only.
+
+## Broker and worker sandbox (in progress)
+
+I started connecting the scope rules to an action broker. `broker-simulate` checks that an assignment is active, the worker owns it, the policy version matches, and a GET or HEAD request fits the scope rules. It writes the decision to an audit table before calling a fake transport. The URL query stays out of that audit record. This is still a simulation: it sends no request and does not launch an agent.
+
+I set a one-time request limit for an active assignment with `broker-budget <program> <A-id> <max-requests> <per-minute>`. The per-minute check looks at the last 60 seconds of simulated requests. The simulation reads the current assignment, policy, and remaining budget together under a SQLite write lock. Denied actions are logged but do not use the budget. If the policy changes or either limit runs out, the action is denied. An assignment cannot reset its budget with the same command.
+
+`broker-audit <program> <A-id>` prints the decisions as JSON, without URL query strings. Releasing an assignment blocks its next proposed action because the broker checks the assignment again each time.
+
+`broker-revoke <program> <A-id> <reason>` disables that assignment's socket capability for future actions. The reason goes into the local work history. This is a stop for new broker actions; there is no running network request to interrupt in the current simulation.
+
+I also started a one-action local socket server with `broker-serve-once <program>`. After setting a budget, `broker-packet <program> <A-id>` writes the task under `.data/packets` and a separate random capability under `.data/capabilities`. The task packet does not contain the token. `bounty-trail-worker` reads the private capability file, sends the proposed GET or HEAD action over the Unix socket, and prints the broker's JSON decision without printing the token. The broker checks the token against the current assignment. Malformed socket requests are logged without saving their raw content. The socket is restricted to my local user and removed when that one action finishes. A token only proves the request came from someone holding that private file; the actual worker process and container are not verified yet. There is no real HTTP transport behind it.
+
+The worker launcher in `sandbox/run-worker.sh` is also a starting point. It requires a pinned Docker image, a task packet, its matching capability file, and a local broker socket. Its Docker command uses no network interface, a read-only root filesystem, limited resources, and only those three mounts. The worker image is not built yet, and I haven't run a real container here because Docker is not installed on this Mac. The synthetic launcher test checks the command it would run.

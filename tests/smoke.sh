@@ -92,6 +92,67 @@ assert packet["work"]["id"] == int(sys.argv[2][1:])
 assert sys.argv[3] in packet["recorded_scope_notes_unverified"]
 ' "$mid_assignment" "$mid_work" "$safe_note"
 
+"$root/bounty-trail" scope-import lab "$root/examples/scope-policy.csv" >/dev/null
+"$root/bounty-trail" broker-budget lab "$mid_assignment" 1 1 >/dev/null
+if "$root/bounty-trail" broker-budget lab "$mid_assignment" 2 2 >/dev/null 2>&1; then
+    echo "broker budget could be reset on the same assignment" >&2
+    exit 1
+fi
+"$root/bounty-trail" broker-simulate lab "$mid_assignment" worker_one 1 GET \
+    'https://demo.example.test/api/list?token=synthetic' > "$tmp/broker.json"
+python3 - "$tmp/broker.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result["allowed"] is True
+assert result["fake_transport_called"] is True
+assert result["network_request_sent"] is False
+PY
+if "$root/bounty-trail" broker-simulate lab "$mid_assignment" worker_one 1 GET \
+    https://demo.example.test/api/again > "$tmp/broker-exhausted.json"; then
+    echo "broker allowed a request after the budget was used" >&2
+    exit 1
+fi
+python3 - "$tmp/broker-exhausted.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result["allowed"] is False
+assert result["fake_transport_called"] is False
+assert "budget" in result["reason"]
+PY
+for case in 'worker_two 1 GET https://demo.example.test/api/list' \
+            'worker_one 0 GET https://demo.example.test/api/list' \
+            'worker_one 1 GET https://demo.example.test/admin' \
+            'worker_one 1 POST https://demo.example.test/api/list'; do
+    if "$root/bounty-trail" broker-simulate lab "$mid_assignment" $case \
+        > "$tmp/broker-denied.json"; then
+        echo "broker allowed a denied action: $case" >&2
+        exit 1
+    fi
+    python3 - "$tmp/broker-denied.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result["allowed"] is False
+assert result["fake_transport_called"] is False
+PY
+done
+python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect('.data/lab.db')
+rows = db.execute("SELECT allowed,target_without_query FROM broker_audit ORDER BY id").fetchall()
+assert len(rows) == 6
+assert sum(row[0] for row in rows) == 1
+assert all('synthetic' not in row[1] for row in rows)
+assert db.execute("SELECT used_requests FROM broker_limits").fetchone()[0] == 1
+PY
+"$root/bounty-trail" broker-audit lab "$mid_assignment" > "$tmp/broker-audit.json"
+python3 - "$tmp/broker-audit.json" <<'PY'
+import json, sys
+records = json.load(open(sys.argv[1]))
+assert len(records) == 6
+assert sum(record['allowed'] for record in records) == 1
+assert all('synthetic' not in record['target_without_query'] for record in records)
+PY
+
 if "$root/bounty-trail" dispatch lab worker_one 0 >/dev/null 2>&1; then
     echo "worker received a second active assignment" >&2
     exit 1
@@ -104,6 +165,39 @@ import json, sys
 packet = json.load(sys.stdin)
 assert packet["work"]["id"] == int(sys.argv[1][1:])
 ' "$low_work"
+
+"$root/bounty-trail" broker-budget lab "$low_assignment" 1 1 >/dev/null
+"$root/bounty-trail" broker-simulate lab "$low_assignment" worker_two 1 GET \
+    https://demo.example.test/api/one > "$tmp/parallel-one.json" &
+first_pid=$!
+"$root/bounty-trail" broker-simulate lab "$low_assignment" worker_two 1 GET \
+    https://demo.example.test/api/two > "$tmp/parallel-two.json" &
+second_pid=$!
+if wait "$first_pid"; then first_status=0; else first_status=$?; fi
+if wait "$second_pid"; then second_status=0; else second_status=$?; fi
+python3 - "$tmp/parallel-one.json" "$tmp/parallel-two.json" \
+    "$first_status" "$second_status" "$low_assignment" <<'PY'
+import json, sqlite3, sys
+results = [json.load(open(path)) for path in sys.argv[1:3]]
+assert sorted(map(int, sys.argv[3:5])) == [0, 2]
+assert sum(result['allowed'] for result in results) == 1
+assert sum(result['fake_transport_called'] for result in results) == 1
+db = sqlite3.connect('.data/lab.db')
+assignment = int(sys.argv[5][1:])
+assert db.execute('SELECT used_requests FROM broker_limits WHERE assignment_id=?',
+                  (assignment,)).fetchone()[0] == 1
+PY
+
+"$root/bounty-trail" scope-import lab "$root/examples/scope-policy.csv" >/dev/null
+if "$root/bounty-trail" broker-simulate lab "$low_assignment" worker_two 1 GET \
+    https://demo.example.test/api/after-update > "$tmp/stale-policy.json"; then
+    echo "broker accepted an old policy version" >&2
+    exit 1
+fi
+python3 - "$tmp/stale-policy.json" <<'PY'
+import json, sys
+assert 'policy version' in json.load(open(sys.argv[1]))['reason']
+PY
 
 if "$root/bounty-trail" finish lab "$mid_assignment" done \
     "No test recorded" >/dev/null 2>&1; then
@@ -122,7 +216,48 @@ import json, sys
 packet = json.load(sys.stdin)
 assert packet["work"]["id"] == int(sys.argv[1][1:])
 ' "$mid_work"
+"$root/bounty-trail" broker-budget lab "$retry_assignment" 3 1 >/dev/null
+"$root/bounty-trail" broker-simulate lab "$retry_assignment" worker_three 2 GET \
+    https://demo.example.test/api/first > "$tmp/rate-first.json"
+if "$root/bounty-trail" broker-simulate lab "$retry_assignment" worker_three 2 GET \
+    https://demo.example.test/api/second > "$tmp/rate-denied.json"; then
+    echo "broker exceeded the rolling rate limit" >&2
+    exit 1
+fi
+python3 - "$tmp/rate-denied.json" "$retry_assignment" <<'PY'
+import json, sqlite3, sys
+assert json.load(open(sys.argv[1]))['reason'] == 'rate limit reached'
+assignment = int(sys.argv[2][1:])
+db = sqlite3.connect('.data/lab.db')
+assert db.execute('SELECT used_requests FROM broker_limits WHERE assignment_id=?',
+                  (assignment,)).fetchone()[0] == 1
+db.execute('UPDATE broker_request_log SET sent_epoch=sent_epoch-61 '
+           'WHERE assignment_id=?', (assignment,))
+db.commit()
+PY
+"$root/bounty-trail" broker-simulate lab "$retry_assignment" worker_three 2 GET \
+    https://demo.example.test/api/third > "$tmp/rate-third.json"
+python3 - "$tmp/rate-third.json" "$retry_assignment" <<'PY'
+import json, sqlite3, sys
+assert json.load(open(sys.argv[1]))['allowed'] is True
+assignment = int(sys.argv[2][1:])
+db = sqlite3.connect('.data/lab.db')
+assert db.execute('SELECT used_requests FROM broker_limits WHERE assignment_id=?',
+                  (assignment,)).fetchone()[0] == 2
+PY
 "$root/bounty-trail" release lab "$retry_assignment" "Worker stopped"
+if "$root/bounty-trail" broker-simulate lab "$retry_assignment" worker_three 2 GET \
+    https://demo.example.test/api/after-release > "$tmp/released-worker.json"; then
+    echo "broker allowed a released assignment" >&2
+    exit 1
+fi
+python3 - "$tmp/released-worker.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result['allowed'] is False
+assert result['reason'] == 'assignment is not active'
+assert result['fake_transport_called'] is False
+PY
 
 high_assignment=$("$root/bounty-trail" dispatch lab worker_four 2)
 high_assignment=${high_assignment%% *}
@@ -244,6 +379,7 @@ scope_allowed GET https://app.example.test/api/status
 scope_allowed POST https://APP.EXAMPLE.TEST:443/api/status
 scope_allowed GET https://sub.example.test/public/info
 scope_denied GET https://app.example.test/api/admin/users
+scope_denied GET https://app.example.test/api/ADMIN/users
 python3 - "$tmp/scope-check.json" <<'PY'
 import json, sys
 decision = json.load(open(sys.argv[1]))
@@ -260,6 +396,7 @@ scope_denied GET http://app.example.test/api/status
 scope_invalid GET https://app.example.test/api/../admin
 scope_invalid GET https://app.example.test/api/%2e%2e/admin
 scope_invalid GET https://app.example.test/api/%2fadmin
+scope_invalid GET https://app.example.test/api/%61dmin
 
 cat > "$tmp/invalid-scope.csv" <<'CSV'
 effect,origin,path_prefix,methods,source,reviewed_on,expires_on

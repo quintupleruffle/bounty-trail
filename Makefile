@@ -2,15 +2,21 @@ CXX ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -pedantic -O2
 LDLIBS ?= -lsqlite3
 
-all: bounty-trail
+all: bounty-trail bounty-trail-worker
 
-bounty-trail: main.cpp scope_gate.cpp scope_gate.hpp
-	$(CXX) $(CXXFLAGS) main.cpp scope_gate.cpp -o $@ $(LDLIBS)
+bounty-trail: main.cpp scope_gate.cpp scope_gate.hpp broker.cpp broker.hpp broker_socket.cpp broker_socket.hpp
+	$(CXX) $(CXXFLAGS) main.cpp scope_gate.cpp broker.cpp broker_socket.cpp -o $@ $(LDLIBS)
 
-test: bounty-trail
+bounty-trail-worker: worker_client.cpp broker_socket.cpp broker_socket.hpp
+	$(CXX) $(CXXFLAGS) worker_client.cpp broker_socket.cpp -o $@
+
+test: bounty-trail bounty-trail-worker
 	sh tests/smoke.sh
+	sh tests/broker.sh
+	sh tests/sandbox.sh
+	sh tests/socket.sh
 
 clean:
-	rm -f bounty-trail
+	rm -f bounty-trail bounty-trail-worker
 
 .PHONY: all test clean

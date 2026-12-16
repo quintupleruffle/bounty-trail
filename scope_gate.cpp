@@ -134,18 +134,13 @@ void validate_url_chars(const string& value) {
             throw runtime_error("URL has unsupported characters");
 }
 
-void validate_percent(const string& value, bool path) {
+void validate_percent(const string& value) {
     for (size_t i = 0; i < value.size(); ++i) {
         if (value[i] != '%') continue;
         if (i + 2 >= value.size()) throw runtime_error("Invalid percent encoding");
         const int high = hex_value(static_cast<unsigned char>(value[i + 1]));
         const int low = hex_value(static_cast<unsigned char>(value[i + 2]));
         if (high < 0 || low < 0) throw runtime_error("Invalid percent encoding");
-        const int decoded = high * 16 + low;
-        if (path && (decoded <= 32 || decoded >= 127 || decoded == '/' ||
-                     decoded == '\\' || decoded == '.' || decoded == '%' ||
-                     decoded == '?' || decoded == '#' || decoded == ';'))
-            throw runtime_error("Ambiguous path encoding");
         i += 2;
     }
 }
@@ -158,9 +153,8 @@ void validate_path(const string& path, bool policy_prefix) {
     if (policy_prefix && path.size() > 1 && path.back() == '/')
         throw runtime_error("Path prefix must not end in a slash");
     validate_url_chars(path);
-    if (policy_prefix && path.find('%') != string::npos)
-        throw runtime_error("Encoded scope path prefix is not supported");
-    validate_percent(path, true);
+    if (path.find('%') != string::npos)
+        throw runtime_error("Encoded URL paths are not supported");
     size_t start = 1;
     while (start <= path.size()) {
         const size_t end = path.find('/', start);
@@ -219,9 +213,11 @@ bool rule_matches(const ScopeRule& rule, const ScopeTarget& target) {
     const size_t marker = rule.origin.find("://");
     const Origin origin = parse_origin(rule.origin.substr(0, marker),
                                        rule.origin.substr(marker + 3), true);
+    const bool path_match = path_matches(rule.path_prefix, target.path) ||
+        (rule.effect == "deny" &&
+         path_matches(lower_ascii(rule.path_prefix), lower_ascii(target.path)));
     return origin.scheme == target.scheme && origin.port == target.port &&
-           host_matches(origin, target.host) &&
-           path_matches(rule.path_prefix, target.path) &&
+           host_matches(origin, target.host) && path_match &&
            rule_method_matches(rule.methods, target.method);
 }
 
@@ -250,7 +246,7 @@ ScopeTarget parse_scope_target(const string& method, const string& url) {
         }
     }
     validate_path(path, false);
-    validate_percent(query, false);
+    validate_percent(query);
     return {origin.scheme, origin.host, path, query, origin.port, method};
 }
 
@@ -296,7 +292,7 @@ ScopeDecision evaluate_scope(const vector<ScopeRule>& rules,
         return {false, "invalid target", 0};
     try {
         validate_path(target.path, false);
-        validate_percent(target.query, false);
+        validate_percent(target.query);
         for (const ScopeRule& rule : rules) {
             validate_scope_rule(rule);
             if (rule.reviewed_on > today)
