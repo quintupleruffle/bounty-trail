@@ -45,7 +45,7 @@ The handoff view lists open questions, their source observations, planned tests,
 
 I give each backlog item a priority from 1 to 5, the number of accounts it needs (0 to 2), a task, and a reason for trying it. The dispatcher picks the highest-priority ready item that fits the worker's available account count. Those account numbers are estimates I enter, not accounts the tool checks or reserves. It reserves the work item in SQLite, so another dispatch won't hand out the same work at the same time. `packet` prints its question, source observation, existing tests and results, and recorded scope notes as JSON. Those notes are context, not verified permission.
 
-I use `finish` to mark an assignment `done`, `review`, or `blocked`. `done` only works after the question has a checked test result. It's still a status I enter myself; the tool doesn't prove that the result covers every detail of the task. If I need to stop while an assignment is still active, `release <program> <A-id> <reason>` puts it back in the ready backlog. I can also revisit finished or blocked work with `requeue`, and `history` shows what happened to the item:
+If I've linked the source observation to an asset, the handoff packet includes that asset as unverified context. I use `finish` to mark an assignment `done`, `review`, or `blocked`. `done` only works after the question has a checked test result. It's still a status I enter myself; the tool doesn't prove that the result covers every detail of the task. If I need to stop while an assignment is still active, `release <program> <A-id> <reason>` puts it back in the ready backlog. I can also revisit finished or blocked work with `requeue`, and `history` shows what happened to the item:
 
 ~~~sh
 ./bounty-trail requeue demo W1 "Want to try a different path"
@@ -59,9 +59,10 @@ I don't want a route I saw in a browser capture to turn into permission to test 
 ~~~sh
 ./bounty-trail scope-import demo examples/scope-policy.csv
 ./bounty-trail scope-check demo GET https://demo.example.test/api/users/123/exports
+./bounty-trail scope-batch demo examples/requests.csv
 ~~~
 
-`scope-check` prints a JSON decision and never sends the request. Malformed URLs get denied JSON too. A matched rule includes its source and review dates in the decision, and the policy version goes up with each successful import. A failed import leaves the previous version in place. A matching deny rule takes priority. A missing or expired policy or an unknown target gets denied. I still have to review the actual program brief myself before importing a real policy, since the CSV is only as accurate as what I put in it.
+`scope-check` prints a JSON decision and never sends the request. `scope-batch` reads up to 1,000 method and URL pairs from a CSV and shows all their decisions in one JSON response. It leaves query strings out of that output. Malformed URLs get denied JSON too. A matched rule includes its source and review dates in the single check, and the policy version goes up with each successful import. A failed import leaves the previous version in place. A matching deny rule takes priority. A missing or expired policy or an unknown target gets denied. I still have to review the actual program brief myself before importing a real policy, since the CSV is only as accurate as what I put in it.
 
 For now, I reject encoded paths and treat case variants of excluded paths as excluded too. That can block a valid route, but it avoids assuming every server handles path casing and encoding the same way.
 
@@ -70,9 +71,12 @@ The asset list is separate from that policy. HAR Route Map imports add routes I'
 ~~~sh
 ./bounty-trail asset-add demo repository example/test-repo "manual research"
 ./bounty-trail assets demo
+./bounty-trail asset-link demo X1 O2
+./bounty-trail asset-map demo
+./bounty-trail asset-gaps demo
 ~~~
 
-An observed asset isn't automatically approved to test. The list gives me a place to track leads beyond browser routes, including repositories and other things I find later. Adding the same kind and locator again updates `last_seen` and keeps each source I entered.
+An observed asset isn't automatically approved to test. The list gives me a place to track leads beyond browser routes, including repositories and other things I find later. Adding the same kind and locator again updates `last_seen` and keeps each source I entered. I can link an asset to an observation, then `asset-map` shows the questions, tests, and results that grew out of it. `asset-gaps` shows where that record stops: no observation, no question, no test plan, or a test without a result. It also flags blocked, inconclusive, and unexpected results for follow-up. These JSON views help me review my notes; neither one grants permission to test a target.
 
 ## Routes from HAR Route Map
 
@@ -82,7 +86,7 @@ My [HAR Route Map](https://github.com/quintupleruffle/har-route-map) project can
 ./bounty-trail import-routes demo examples/routes.csv demo.example.test
 ~~~
 
-Importing the same CSV twice won't duplicate those route observations. Imported routes also show up in `assets` as observed leads. A route or ID-like path is still just a starting point for research; it doesn't establish a security issue.
+Importing the same CSV twice won't duplicate those route observations. Imported routes also show up in `assets` and link to their observations in `asset-map`. A route or ID-like path is still just a starting point for research; it doesn't establish a security issue.
 
 ## Local data and limits
 
@@ -98,8 +102,12 @@ I set a one-time request limit for an active assignment with `broker-budget <pro
 
 `broker-audit <program> <A-id>` prints the decisions as JSON, without URL query strings. Releasing an assignment blocks its next proposed action because the broker checks the assignment again each time.
 
+`broker-status <program> <A-id>` shows the current assignment state, request counts, rate limit, policy version, and whether its capability was revoked. It does not print the capability token. The status is a snapshot of local records, not an approval for any particular URL.
+
 `broker-revoke <program> <A-id> <reason>` disables that assignment's socket capability for future actions. The reason goes into the local work history. This is a stop for new broker actions; there is no running network request to interrupt in the current simulation.
 
 I also started a one-action local socket server with `broker-serve-once <program>`. After setting a budget, `broker-packet <program> <A-id>` writes the task under `.data/packets` and a separate random capability under `.data/capabilities`. The task packet does not contain the token. `bounty-trail-worker` reads the private capability file, sends the proposed GET or HEAD action over the Unix socket, and prints the broker's JSON decision without printing the token. The broker checks the token against the current assignment. Malformed socket requests are logged without saving their raw content. The socket is restricted to my local user and removed when that one action finishes. A token only proves the request came from someone holding that private file; the actual worker process and container are not verified yet. There is no real HTTP transport behind it.
 
-The worker launcher in `sandbox/run-worker.sh` is also a starting point. It requires a pinned Docker image, a task packet, its matching capability file, and a local broker socket. Its Docker command uses no network interface, a read-only root filesystem, limited resources, and only those three mounts. The worker image is not built yet, and I haven't run a real container here because Docker is not installed on this Mac. The synthetic launcher test checks the command it would run.
+`broker-serve <program> <max-actions> [idle-seconds]` keeps that socket open for several proposals, up to 100. It checks the assignment, capability, policy, and budget again for each one. Denied proposals count toward the server's action limit but do not spend the request budget. The server closes after the limit or an idle period; that period is 60 seconds by default and can be set as high as 300. This is still a local simulation with no HTTP requests.
+
+The worker launcher in `sandbox/run-worker.sh` is also a starting point. It requires a pinned Docker image, a task packet, its matching capability file, and a local broker socket. Its Docker command uses no network interface, a read-only root filesystem, limited resources, and only those three mounts. It uses my non-root user ID so the worker can read the owner-only packet and token and connect to the owner-only socket. The worker image is not built yet, and I haven't run a real container here because Docker is not installed on this Mac. The synthetic launcher test checks the command it would run; it cannot prove the socket mount works in Docker.

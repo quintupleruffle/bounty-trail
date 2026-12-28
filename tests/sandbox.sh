@@ -45,12 +45,14 @@ DOCKER_CAPTURE="$tmp/docker-args" PATH="$tmp/bin:$PATH" \
     "$tmp/project/.data/packets/demo.json"
 python3 - "$tmp/docker-args" "$image" <<'PY'
 import sys
+import os
 args = open(sys.argv[1]).read().splitlines()
 for flag in ('--network=none', '--read-only', '--cap-drop=ALL',
              '--security-opt=no-new-privileges', '--pull=never',
              '--entrypoint=/worker'):
     assert flag in args, flag
 assert '--privileged' not in args
+assert '--user=' + str(os.getuid()) + ':' + str(os.getgid()) in args
 assert args[-2:] == [sys.argv[2], '/work/packet.json']
 assert sum('type=bind,' in arg for arg in args) == 3
 assert all('docker.sock' not in arg for arg in args)

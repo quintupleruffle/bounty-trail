@@ -152,6 +152,10 @@ public:
             "source TEXT NOT NULL, first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
             "last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
             "PRIMARY KEY(asset,source));"
+            "CREATE TABLE IF NOT EXISTS asset_observations ("
+            "asset INTEGER NOT NULL REFERENCES observed_assets(id), "
+            "observation INTEGER NOT NULL REFERENCES items(id), "
+            "PRIMARY KEY(asset,observation));"
             "INSERT OR IGNORE INTO asset_sources(asset,source) "
             "SELECT id,source FROM observed_assets;"
             "CREATE TABLE IF NOT EXISTS broker_audit ("
@@ -585,6 +589,27 @@ void dispatch_work(Database& db, const string& worker, int accounts) {
     cout << "A" << id << " assigned W" << work << " to " << worker << '\n';
 }
 
+void print_observed_asset_links(Database& db, int observation, ostream& output) {
+    Statement query(db.raw(),
+        "SELECT a.id,a.kind,a.locator FROM asset_observations l "
+        "JOIN observed_assets a ON a.id=l.asset "
+        "WHERE l.observation=? ORDER BY a.id");
+    sqlite3_bind_int(query.get(), 1, observation);
+    output << '[';
+    int step = SQLITE_OK;
+    bool first = true;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        if (!first) output << ',';
+        first = false;
+        output << "{\"id\":" << sqlite3_column_int(query.get(), 0)
+               << ",\"kind\":" << json_escape(column_text(query.get(), 1))
+               << ",\"locator\":" << json_escape(column_text(query.get(), 2))
+               << '}';
+    }
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    output << ']';
+}
+
 void print_packet(Database& db, const vector<Item>& items, int assignment_id) {
     const Assignment assignment = require_assignment(db, assignment_id);
     if (assignment.state != "active") throw runtime_error("Assignment is no longer active");
@@ -619,7 +644,11 @@ void print_packet(Database& db, const vector<Item>& items, int assignment_id) {
         cout << "\"id\":" << observation->id
              << ",\"text\":" << json_escape(observation->text)
              << ",\"source\":" << json_escape(observation->detail);
-    cout << "},\"tests\":[";
+    cout << "},\"observed_assets_unverified\":";
+    print_observed_asset_links(db, observation &&
+                                  observation->kind == "observation"
+                                  ? observation->id : 0, cout);
+    cout << ",\"tests\":[";
     first = true;
     for (const Item& test : items) {
         if (test.kind != "test" || test.parent != question->id) continue;
@@ -821,6 +850,20 @@ int save_asset(Database& db, const string& kind, const string& locator,
     }
 }
 
+void link_asset_observation(Database& db, int asset, int observation) {
+    {
+        Statement query(db.raw(), "SELECT id FROM observed_assets WHERE id=?");
+        sqlite3_bind_int(query.get(), 1, asset);
+        if (sqlite3_step(query.get()) != SQLITE_ROW)
+            throw runtime_error("No observed asset found with ID X" + to_string(asset));
+    }
+    Statement insert(db.raw(),
+        "INSERT OR IGNORE INTO asset_observations(asset,observation) VALUES(?,?)");
+    sqlite3_bind_int(insert.get(), 1, asset);
+    sqlite3_bind_int(insert.get(), 2, observation);
+    done(db, insert.get());
+}
+
 void print_assets(Database& db) {
     Statement query(db.raw(),
         "SELECT a.id,a.kind,a.locator,"
@@ -836,6 +879,170 @@ void print_assets(Database& db) {
     }
     if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
     if (!any) cout << "No observed assets.\n";
+}
+
+void print_asset_map(Database& db, const vector<Item>& items) {
+    Statement assets(db.raw(),
+        "SELECT id,kind,locator FROM observed_assets ORDER BY id");
+    cout << "{\"scope_authorized_by_map\":false,\"assets\":[";
+    int asset_step = SQLITE_OK;
+    bool first_asset = true;
+    while ((asset_step = sqlite3_step(assets.get())) == SQLITE_ROW) {
+        if (!first_asset) cout << ',';
+        first_asset = false;
+        const int asset = sqlite3_column_int(assets.get(), 0);
+        cout << "{\"id\":" << asset
+             << ",\"kind\":" << json_escape(column_text(assets.get(), 1))
+             << ",\"locator\":" << json_escape(column_text(assets.get(), 2))
+             << ",\"sources\":[";
+        {
+            Statement sources(db.raw(),
+                "SELECT source FROM asset_sources WHERE asset=? ORDER BY source");
+            sqlite3_bind_int(sources.get(), 1, asset);
+            int step = SQLITE_OK;
+            bool first = true;
+            while ((step = sqlite3_step(sources.get())) == SQLITE_ROW) {
+                if (!first) cout << ',';
+                first = false;
+                cout << json_escape(column_text(sources.get(), 0));
+            }
+            if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+        }
+        cout << "],\"observations\":[";
+        {
+            Statement links(db.raw(),
+                "SELECT observation FROM asset_observations "
+                "WHERE asset=? ORDER BY observation");
+            sqlite3_bind_int(links.get(), 1, asset);
+            int step = SQLITE_OK;
+            bool first_observation = true;
+            while ((step = sqlite3_step(links.get())) == SQLITE_ROW) {
+                if (!first_observation) cout << ',';
+                first_observation = false;
+                const int observation_id = sqlite3_column_int(links.get(), 0);
+                const Item* observation = find_item(items, observation_id);
+                if (!observation || observation->kind != "observation")
+                    throw runtime_error("Asset link has an invalid observation");
+                cout << "{\"id\":" << observation_id
+                     << ",\"text\":" << json_escape(observation->text)
+                     << ",\"questions\":[";
+                bool first_question = true;
+                for (const Item& question : items) {
+                    if (question.kind != "question" ||
+                        question.parent != observation_id) continue;
+                    if (!first_question) cout << ',';
+                    first_question = false;
+                    cout << "{\"id\":" << question.id
+                         << ",\"text\":" << json_escape(question.text)
+                         << ",\"state\":"
+                         << json_escape(question_state(question, items))
+                         << ",\"tests\":[";
+                    bool first_test = true;
+                    for (const Item& test : items) {
+                        if (test.kind != "test" || test.parent != question.id)
+                            continue;
+                        if (!first_test) cout << ',';
+                        first_test = false;
+                        cout << "{\"id\":" << test.id
+                             << ",\"plan\":" << json_escape(test.text)
+                             << ",\"result\":";
+                        const Item* result = nullptr;
+                        for (const Item& candidate : items)
+                            if (candidate.kind == "result" &&
+                                candidate.parent == test.id) result = &candidate;
+                        if (result)
+                            cout << "{\"id\":" << result->id
+                                 << ",\"status\":" << json_escape(result->status)
+                                 << ",\"note\":" << json_escape(result->text)
+                                 << '}';
+                        else cout << "null";
+                        cout << '}';
+                    }
+                    cout << "]}";
+                }
+                cout << "]}";
+            }
+            if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+        }
+        cout << "]}";
+    }
+    if (asset_step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    cout << "]}\n";
+}
+
+void print_asset_gaps(Database& db, const vector<Item>& items) {
+    Statement assets(db.raw(),
+        "SELECT id,kind,locator FROM observed_assets ORDER BY id");
+    cout << "{\"scope_authorized_by_gaps\":false,\"assets\":[";
+    int asset_step = SQLITE_OK;
+    bool first_asset = true;
+    while ((asset_step = sqlite3_step(assets.get())) == SQLITE_ROW) {
+        const int asset = sqlite3_column_int(assets.get(), 0);
+        int observations = 0;
+        int questions = 0;
+        int tests = 0;
+        int results = 0;
+        bool question_needed = false;
+        bool test_needed = false;
+        bool result_needed = false;
+        bool followup_needed = false;
+        {
+            Statement links(db.raw(),
+                "SELECT observation FROM asset_observations WHERE asset=?");
+            sqlite3_bind_int(links.get(), 1, asset);
+            int step = SQLITE_OK;
+            while ((step = sqlite3_step(links.get())) == SQLITE_ROW) {
+                ++observations;
+                const int observation = sqlite3_column_int(links.get(), 0);
+                int local_questions = 0;
+                for (const Item& question : items) {
+                    if (question.kind != "question" ||
+                        question.parent != observation) continue;
+                    ++questions;
+                    ++local_questions;
+                    int local_tests = 0;
+                    for (const Item& test : items) {
+                        if (test.kind != "test" || test.parent != question.id)
+                            continue;
+                        ++tests;
+                        ++local_tests;
+                        bool has_result = false;
+                        for (const Item& result : items)
+                            if (result.kind == "result" &&
+                                result.parent == test.id) {
+                                has_result = true;
+                                if (result.status != "expected")
+                                    followup_needed = true;
+                            }
+                        if (has_result) ++results;
+                        else result_needed = true;
+                    }
+                    if (!local_tests) test_needed = true;
+                }
+                if (!local_questions) question_needed = true;
+            }
+            if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+        }
+        string gap;
+        if (!observations) gap = "observation_needed";
+        else if (question_needed) gap = "question_needed";
+        else if (test_needed) gap = "test_plan_needed";
+        else if (result_needed) gap = "result_needed";
+        else if (followup_needed) gap = "followup_needed";
+        if (gap.empty()) continue;
+        if (!first_asset) cout << ',';
+        first_asset = false;
+        cout << "{\"id\":" << asset
+             << ",\"kind\":" << json_escape(column_text(assets.get(), 1))
+             << ",\"locator\":" << json_escape(column_text(assets.get(), 2))
+             << ",\"gap\":" << json_escape(gap)
+             << ",\"counts\":{\"observations\":" << observations
+             << ",\"questions\":" << questions
+             << ",\"tests\":" << tests
+             << ",\"results\":" << results << "}}";
+    }
+    if (asset_step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    cout << "]}\n";
 }
 
 vector<ScopeRule> load_scope_rules(Database& db) {
@@ -938,6 +1145,52 @@ bool print_scope_check(Database& db, const string& method, const string& url) {
     } else cout << "null";
     cout << ",\"network_request_sent\":false}\n";
     return decision.allowed;
+}
+
+bool print_scope_batch(Database& db, const fs::path& path) {
+    if (fs::file_size(path) > 2 * 1024 * 1024)
+        throw runtime_error("Scope batch file is too large");
+    const auto rows = read_csv(path);
+    if (rows.empty() || rows[0].size() != 2 ||
+        rows[0][0] != "method" || rows[0][1] != "url")
+        throw runtime_error("Scope batch needs method,url columns");
+    if (rows.size() < 2 || rows.size() > 1001)
+        throw runtime_error("Scope batch needs 1 to 1000 requests");
+    const vector<ScopeRule> rules = load_scope_rules(db);
+    const int version = scope_policy_version(db);
+    const string today = today_local();
+    bool all_allowed = true;
+    cout << "{\"offline_only\":true,\"policy_version\":" << version
+         << ",\"decisions\":[";
+    for (size_t i = 1; i < rows.size(); ++i) {
+        if (i > 1) cout << ',';
+        const auto& row = rows[i];
+        const string method = row.size() == 2 && row[0].size() <= 16
+            ? row[0] : "<invalid>";
+        ScopeDecision decision{false, "invalid row", 0};
+        string target_without_query = "<invalid>";
+        if (row.size() == 2 && row[0].size() <= 16 &&
+            row[1].size() <= 2048) {
+            try {
+                const ScopeTarget target = parse_scope_target(row[0], row[1]);
+                target_without_query = target.scheme + "://" + target.host +
+                    ":" + to_string(target.port) + target.path;
+                decision = evaluate_scope(rules, target, today);
+            } catch (const exception&) {
+                decision.reason = "invalid target";
+            }
+        }
+        if (!decision.allowed) all_allowed = false;
+        cout << "{\"row\":" << i + 1
+             << ",\"method\":" << json_escape(method)
+             << ",\"target_without_query\":"
+             << json_escape(target_without_query)
+             << ",\"allowed\":" << (decision.allowed ? "true" : "false")
+             << ",\"reason\":" << json_escape(decision.reason)
+             << ",\"rule_id\":" << decision.rule_id << '}';
+    }
+    cout << "]}\n";
+    return all_allowed;
 }
 
 string new_capability_token() {
@@ -1065,12 +1318,24 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
     const string stem = program + "-A" + to_string(assignment_id);
     const fs::path packet_path = packet_directory / (stem + ".json");
     const fs::path capability_path = capability_directory / (stem + ".token");
+    int observation_id = 0;
+    {
+        Statement question(db.raw(),
+            "SELECT parent FROM items WHERE id=? AND kind='question'");
+        sqlite3_bind_int(question.get(), 1, work.question);
+        if (sqlite3_step(question.get()) != SQLITE_ROW)
+            throw runtime_error("Work question is missing");
+        observation_id = sqlite3_column_int(question.get(), 0);
+    }
     ostringstream packet;
     packet << "{\"offline_only\":true,\"assignment_id\":" << assignment_id
            << ",\"worker\":" << json_escape(assignment.worker)
            << ",\"policy_version\":" << version
            << ",\"task\":" << json_escape(work.task)
-           << ",\"why\":" << json_escape(work.why) << "}\n";
+           << ",\"why\":" << json_escape(work.why)
+           << ",\"observed_assets_unverified\":";
+    print_observed_asset_links(db, observation_id, packet);
+    packet << "}\n";
     write_private_file(packet_path, packet.str());
     try {
         write_private_file(capability_path, token + '\n');
@@ -1221,8 +1486,9 @@ SocketProposal parse_socket_action(const string& line) {
              fields[3], fields[4]}, fields[5]};
 }
 
-void serve_broker_simulation_once(Database& db) {
-    serve_one_broker_action(".data/bounty-trail-broker.sock",
+void serve_broker_simulation(Database& db, int max_actions, int idle_seconds) {
+    serve_broker_actions(".data/bounty-trail-broker.sock", max_actions,
+        idle_seconds,
         [&](const string& line) {
             const SocketProposal proposal = parse_socket_action(line);
             ostringstream response;
@@ -1271,6 +1537,86 @@ void print_broker_audit(Database& db, int assignment_id) {
     cout << "]\n";
 }
 
+void print_broker_status(Database& db, int assignment_id) {
+    Transaction transaction(db);
+    const Assignment assignment = require_assignment(db, assignment_id);
+    const Work work = require_work(db, assignment.work);
+    const int current_policy = scope_policy_version(db);
+    int budget_policy = 0;
+    int max_requests = 0;
+    int used_requests = 0;
+    int per_minute = 0;
+    bool budget_configured = false;
+    {
+        Statement query(db.raw(),
+            "SELECT policy_version,max_requests,used_requests,max_per_minute "
+            "FROM broker_limits WHERE assignment_id=?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW) {
+            budget_configured = true;
+            budget_policy = sqlite3_column_int(query.get(), 0);
+            max_requests = sqlite3_column_int(query.get(), 1);
+            used_requests = sqlite3_column_int(query.get(), 2);
+            per_minute = sqlite3_column_int(query.get(), 3);
+        } else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    bool capability_configured = false;
+    bool capability_revoked = false;
+    int capability_policy = 0;
+    {
+        Statement query(db.raw(),
+            "SELECT policy_version,revoked FROM broker_capabilities "
+            "WHERE assignment_id=?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW) {
+            capability_configured = true;
+            capability_policy = sqlite3_column_int(query.get(), 0);
+            capability_revoked = sqlite3_column_int(query.get(), 1) != 0;
+        } else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    const time_t now = time(nullptr);
+    if (now == static_cast<time_t>(-1))
+        throw runtime_error("Could not read current time");
+    int recent_requests = 0;
+    {
+        Statement query(db.raw(),
+            "SELECT COUNT(*) FROM broker_request_log WHERE assignment_id=? "
+            "AND sent_epoch>?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        sqlite3_bind_int64(query.get(), 2,
+                           static_cast<sqlite3_int64>(now) - 60);
+        if (sqlite3_step(query.get()) != SQLITE_ROW)
+            throw runtime_error(sqlite3_errmsg(db.raw()));
+        recent_requests = sqlite3_column_int(query.get(), 0);
+    }
+    transaction.commit();
+    cout << "{\"assignment_id\":" << assignment_id
+         << ",\"worker\":" << json_escape(assignment.worker)
+         << ",\"assignment_active\":"
+         << (assignment.state == "active" && work.state == "assigned"
+             ? "true" : "false")
+         << ",\"current_policy_version\":" << current_policy
+         << ",\"budget\":{\"configured\":"
+         << (budget_configured ? "true" : "false")
+         << ",\"policy_version\":" << budget_policy
+         << ",\"policy_current\":"
+         << (budget_configured && budget_policy == current_policy ? "true" : "false")
+         << ",\"max_requests\":" << max_requests
+         << ",\"used_requests\":" << used_requests
+         << ",\"remaining_requests\":" << max(0, max_requests - used_requests)
+         << ",\"per_minute\":" << per_minute
+         << ",\"used_last_60_seconds\":" << recent_requests
+         << ",\"remaining_last_60_seconds\":" << max(0, per_minute - recent_requests)
+         << "},\"capability\":{\"configured\":"
+         << (capability_configured ? "true" : "false")
+         << ",\"revoked\":" << (capability_revoked ? "true" : "false")
+         << ",\"policy_current\":"
+         << (capability_configured && capability_policy == current_policy
+             ? "true" : "false") << "}}\n";
+}
+
 int import_routes(Database& db, const fs::path& path, const string& host) {
     const auto rows = read_csv(path);
     const string selected_host = lowercase(host);
@@ -1293,16 +1639,19 @@ int import_routes(Database& db, const fs::path& path, const string& host) {
                                 row[columns["route"]];
             const string detail = "HAR Route Map; statuses: " + row[columns["statuses"]];
             if (!valid_text(text) || !valid_text(detail)) continue;
-            save_asset(db, "route", text, "HAR Route Map");
-            bool duplicate = false;
+            const int asset = save_asset(db, "route", text, "HAR Route Map");
+            int observation_id = 0;
             for (const Item& item : existing)
                 if (item.kind == "observation" && item.text == text &&
                     item.detail.rfind("HAR Route Map;", 0) == 0)
-                    duplicate = true;
-            if (duplicate) continue;
-            const int id = db.add("observation", 0, "noted", text, detail);
-            existing.push_back({id, "observation", 0, "noted", text, detail, ""});
-            ++count;
+                    observation_id = item.id;
+            if (!observation_id) {
+                observation_id = db.add("observation", 0, "noted", text, detail);
+                existing.push_back({observation_id, "observation", 0, "noted",
+                                    text, detail, ""});
+                ++count;
+            }
+            link_asset_observation(db, asset, observation_id);
         }
         db.execute("COMMIT");
     } catch (...) {
@@ -1403,14 +1752,20 @@ void usage() {
          << "  bounty-trail import-routes <program> <routes.csv> <exact-host>\n"
          << "  bounty-trail scope-import <program> <policy.csv>\n"
          << "  bounty-trail scope-check <program> <METHOD> <http(s)-url>\n"
+         << "  bounty-trail scope-batch <program> <requests.csv>\n"
          << "  bounty-trail broker-budget <program> <A-id> <max-requests> <per-minute>\n"
          << "  bounty-trail broker-packet <program> <A-id>\n"
          << "  bounty-trail broker-revoke <program> <A-id> <reason>\n"
          << "  bounty-trail broker-simulate <program> <A-id> <worker> <policy-version> <METHOD> <http(s)-url>\n"
          << "  bounty-trail broker-serve-once <program>\n"
+         << "  bounty-trail broker-serve <program> <max-actions-1-100> [idle-seconds-1-300]\n"
          << "  bounty-trail broker-audit <program> <A-id>\n"
+         << "  bounty-trail broker-status <program> <A-id>\n"
          << "  bounty-trail asset-add <program> <host|route|repository|other> <locator> <source>\n"
          << "  bounty-trail assets <program>\n"
+         << "  bounty-trail asset-link <program> <X-id> <O-id>\n"
+         << "  bounty-trail asset-map <program>\n"
+         << "  bounty-trail asset-gaps <program>\n"
          << "  bounty-trail queue <program> <Q-id> <priority-1-5> <accounts-needed-0-2> <task> <why>\n"
          << "  bounty-trail backlog <program>\n"
          << "  bounty-trail dispatch <program> <worker> <accounts-available-0-2>\n"
@@ -1485,6 +1840,8 @@ int main(int argc, char* argv[]) {
                  << " scope rules\n";
         } else if (command == "scope-check" && argc == 5) {
             return print_scope_check(db, argv[3], argv[4]) ? 0 : 2;
+        } else if (command == "scope-batch" && argc == 4) {
+            return print_scope_batch(db, argv[3]) ? 0 : 2;
         } else if (command == "broker-budget" && argc == 6) {
             set_broker_budget(db, record_id(argv[3], 'A'),
                 number_arg(argv[4], 1, 10000, "request budget"),
@@ -1500,9 +1857,15 @@ int main(int argc, char* argv[]) {
                 number_arg(argv[5], 0, INT_MAX, "policy version"),
                 argv[6], argv[7], "", false, cout) ? 0 : 2;
         } else if (command == "broker-serve-once" && argc == 3) {
-            serve_broker_simulation_once(db);
+            serve_broker_simulation(db, 1, 10);
+        } else if (command == "broker-serve" && (argc == 4 || argc == 5)) {
+            serve_broker_simulation(db,
+                number_arg(argv[3], 1, 100, "maximum broker actions"),
+                argc == 5 ? number_arg(argv[4], 1, 300, "broker idle seconds") : 60);
         } else if (command == "broker-audit" && argc == 4) {
             print_broker_audit(db, record_id(argv[3], 'A'));
+        } else if (command == "broker-status" && argc == 4) {
+            print_broker_status(db, record_id(argv[3], 'A'));
         } else if (command == "asset-add" && argc == 6 &&
                    valid_text(argv[4]) && valid_text(argv[5], 500)) {
             const string kind = argv[3];
@@ -1512,6 +1875,15 @@ int main(int argc, char* argv[]) {
                  << " observed\n";
         } else if (command == "assets" && argc == 3) {
             print_assets(db);
+        } else if (command == "asset-link" && argc == 5) {
+            const int asset = record_id(argv[3], 'X');
+            const Item& observation = require_item(items, argv[4], "observation");
+            link_asset_observation(db, asset, observation.id);
+            cout << "X" << asset << " linked to O" << observation.id << '\n';
+        } else if (command == "asset-map" && argc == 3) {
+            print_asset_map(db, items);
+        } else if (command == "asset-gaps" && argc == 3) {
+            print_asset_gaps(db, items);
         } else if (command == "queue" && argc == 8 &&
                    valid_text(argv[6]) && valid_text(argv[7])) {
             const Item& question = require_item(items, argv[3], "question");

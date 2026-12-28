@@ -27,6 +27,11 @@ case "$digest" in
 esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ -L "$root/.data" ] || [ -L "$root/.data/packets" ] ||
+   [ -L "$root/.data/capabilities" ]; then
+    echo "worker data directories cannot be symlinks" >&2
+    exit 1
+fi
 packet_dir=$(CDPATH= cd -- "$(dirname -- "$packet_input")" && pwd -P)
 packet_name=$(basename -- "$packet_input")
 case "$packet_name" in
@@ -50,20 +55,34 @@ if [ ! -f "$capability" ] || [ -L "$capability" ]; then
     echo "private worker capability is missing" >&2
     exit 1
 fi
+if [ ! -r "$packet" ] || [ ! -r "$capability" ]; then
+    echo "worker packet and capability must be readable by this user" >&2
+    exit 1
+fi
 
 socket="$root/.data/bounty-trail-broker.sock"
 if [ ! -S "$socket" ] || [ -L "$socket" ]; then
     echo "local broker socket is missing" >&2
     exit 1
 fi
+if [ ! -w "$socket" ]; then
+    echo "local broker socket must be accessible to this user" >&2
+    exit 1
+fi
 if ! command -v docker >/dev/null 2>&1; then
     echo "Docker is needed to run the worker sandbox" >&2
+    exit 1
+fi
+worker_uid=$(id -u)
+worker_gid=$(id -g)
+if [ "$worker_uid" -eq 0 ]; then
+    echo "run the worker launcher as a non-root user" >&2
     exit 1
 fi
 
 exec docker run --rm --pull=never --network=none --read-only \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    --pids-limit=64 --memory=256m --cpus=1 --user=65534:65534 \
+    --pids-limit=64 --memory=256m --cpus=1 --user="$worker_uid:$worker_gid" \
     --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m \
     --mount "type=bind,source=$packet,target=/work/packet.json,readonly" \
     --mount "type=bind,source=$capability,target=/run/bounty-trail/capability,readonly" \

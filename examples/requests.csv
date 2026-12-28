@@ -1,0 +1,3 @@
+method,url
+GET,https://demo.example.test/api/list
+HEAD,https://demo.example.test/admin

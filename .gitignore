@@ -6,3 +6,4 @@ __pycache__/
 .DS_Store
 /bounty-trail
 /bounty-trail-worker
+/docs/scope-sandbox-plan.md

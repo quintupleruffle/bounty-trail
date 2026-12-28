@@ -98,13 +98,18 @@ void set_socket_limits(int fd) {
 
 }  // namespace
 
-void serve_one_broker_action(const string& socket_path,
-                             const SocketActionHandler& handle,
-                             const SocketErrorHandler& record_error) {
+void serve_broker_actions(const string& socket_path, int max_actions,
+                          int idle_seconds,
+                          const SocketActionHandler& handle,
+                          const SocketErrorHandler& record_error) {
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     if (socket_path.empty() || socket_path.size() >= sizeof(address.sun_path))
         throw runtime_error("Broker socket path is too long");
+    if (max_actions < 1 || max_actions > 100)
+        throw runtime_error("Broker action limit must be between 1 and 100");
+    if (idle_seconds < 1 || idle_seconds > 300)
+        throw runtime_error("Broker idle limit must be between 1 and 300 seconds");
     memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
 
     Fd listener(socket(AF_UNIX, SOCK_STREAM, 0));
@@ -120,24 +125,27 @@ void serve_one_broker_action(const string& socket_path,
     if (listen(listener.get(), 1) != 0)
         throw runtime_error(strerror(errno));
 
-    pollfd ready{listener.get(), POLLIN, 0};
-    const int poll_result = poll(&ready, 1, 10000);
-    if (poll_result <= 0 || !(ready.revents & POLLIN))
-        throw runtime_error("No broker action arrived");
-    Fd client(accept(listener.get(), nullptr, nullptr));
-    set_socket_limits(client.get());
-    string response;
-    try {
-        response = handle(read_action(client.get()));
-    } catch (const exception&) {
-        try { record_error(); } catch (const exception&) {}
-        response = "{\"allowed\":false,\"reason\":\"broker request failed\","
-                   "\"fake_transport_called\":false,"
-                   "\"network_request_sent\":false}\n";
+    for (int handled = 0; handled < max_actions; ++handled) {
+        pollfd ready{listener.get(), POLLIN, 0};
+        const int poll_result = poll(&ready, 1, idle_seconds * 1000);
+        if (poll_result == 0 && handled > 0) return;
+        if (poll_result <= 0 || !(ready.revents & POLLIN))
+            throw runtime_error("No broker action arrived");
+        Fd client(accept(listener.get(), nullptr, nullptr));
+        set_socket_limits(client.get());
+        string response;
+        try {
+            response = handle(read_action(client.get()));
+        } catch (const exception&) {
+            try { record_error(); } catch (const exception&) {}
+            response = "{\"allowed\":false,\"reason\":\"broker request failed\","
+                       "\"fake_transport_called\":false,"
+                       "\"network_request_sent\":false}\n";
+        }
+        if (response.size() > 8192 || response.empty() || response.back() != '\n')
+            throw runtime_error("Invalid broker response");
+        write_all(client.get(), response);
     }
-    if (response.size() > 8192 || response.empty() || response.back() != '\n')
-        throw runtime_error("Invalid broker response");
-    write_all(client.get(), response);
 }
 
 string send_one_broker_action(const string& socket_path,

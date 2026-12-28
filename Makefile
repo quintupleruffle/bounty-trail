@@ -15,6 +15,10 @@ test: bounty-trail bounty-trail-worker
 	sh tests/broker.sh
 	sh tests/sandbox.sh
 	sh tests/socket.sh
+	sh tests/socket_multi.sh
+	sh tests/asset_map.sh
+	sh tests/broker_status.sh
+	sh tests/scope_batch.sh
 
 clean:
 	rm -f bounty-trail bounty-trail-worker
