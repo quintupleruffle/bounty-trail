@@ -19,6 +19,13 @@ bool simple_field(const string& value, size_t limit) {
         });
 }
 
+bool note_field(const string& value) {
+    return !value.empty() && value.size() <= 500 &&
+        all_of(value.begin(), value.end(), [](unsigned char ch) {
+            return ch >= 32 && ch != 127 && ch != '\t';
+        });
+}
+
 string read_capability(const string& path) {
     ifstream input(path, ios::binary);
     if (!input) throw runtime_error("Worker capability file is missing");
@@ -38,7 +45,9 @@ string read_capability(const string& path) {
 int main(int argc, char* argv[]) {
     if (argc != 6) {
         cerr << "usage: bounty-trail-worker <A-id> <worker> <policy-version> "
-                "<GET|HEAD> <http(s)-url>\n";
+                "<GET|HEAD> <http(s)-url>\n"
+                "   or: bounty-trail-worker report <A-id> <worker> "
+                "<policy-version> <note>\n";
         return 1;
     }
     try {
@@ -46,22 +55,33 @@ int main(int argc, char* argv[]) {
         const char* capability_path = getenv("BOUNTY_TRAIL_CAPABILITY_FILE");
         if (!socket_path || !capability_path || !*socket_path || !*capability_path)
             throw runtime_error("Broker socket and capability file are required");
-        const string assignment = argv[1];
-        const string worker = argv[2];
-        const string version = argv[3];
-        const string method = argv[4];
-        const string url = argv[5];
+        const bool report = string(argv[1]) == "report";
+        const string assignment = argv[report ? 2 : 1];
+        const string worker = argv[report ? 3 : 2];
+        const string version = argv[report ? 4 : 3];
         if (!simple_field(assignment, 16) || !simple_field(worker, 64) ||
-            !simple_field(version, 10) ||
-            (method != "GET" && method != "HEAD") ||
-            !simple_field(url, 2048))
+            !simple_field(version, 10))
             throw runtime_error("Invalid worker action fields");
         const string token = read_capability(capability_path);
-        const string request = assignment + '\t' + worker + '\t' + version +
-            '\t' + method + '\t' + url + '\t' + token;
+        string request;
+        if (report) {
+            const string note = argv[5];
+            if (!note_field(note)) throw runtime_error("Invalid worker report note");
+            request = "REPORT\t" + assignment + '\t' + worker + '\t' +
+                      version + '\t' + note + '\t' + token;
+        } else {
+            const string method = argv[4];
+            const string url = argv[5];
+            if ((method != "GET" && method != "HEAD") ||
+                !simple_field(url, 2048))
+                throw runtime_error("Invalid worker action fields");
+            request = assignment + '\t' + worker + '\t' + version +
+                      '\t' + method + '\t' + url + '\t' + token;
+        }
         const string response = send_one_broker_action(socket_path, request);
         cout << response;
-        return response.rfind("{\"allowed\":true,", 0) == 0 ? 0 : 2;
+        return response.rfind(report ? "{\"saved\":true,"
+                                     : "{\"allowed\":true,", 0) == 0 ? 0 : 2;
     } catch (const exception& error) {
         cerr << "Worker request failed: " << error.what() << '\n';
         return 1;

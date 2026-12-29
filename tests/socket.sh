@@ -17,12 +17,17 @@ cd "$tmp"
 "$root/bounty-trail" init socket >/dev/null
 observation=$("$root/bounty-trail" observe socket "Synthetic route")
 observation=${observation%% *}
+asset=$("$root/bounty-trail" asset-add socket route "GET demo.example.test/api/list" "synthetic")
+asset=${asset%% *}
+"$root/bounty-trail" asset-link socket "$asset" "$observation" >/dev/null
 question=$("$root/bounty-trail" ask socket "$observation" "Can it be read?")
 question=${question%% *}
 "$root/bounty-trail" queue socket "$question" 3 0 "Read route" "Synthetic test" >/dev/null
 assignment=$("$root/bounty-trail" dispatch socket worker_one 0)
 assignment=${assignment%% *}
 "$root/bounty-trail" scope-import socket "$root/examples/scope-policy.csv" >/dev/null
+review_until=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=7))')
+"$root/bounty-trail" scope-confirm socket 1 "synthetic brief" "$review_until" >/dev/null
 "$root/bounty-trail" broker-budget socket "$assignment" 2 2 >/dev/null
 "$root/bounty-trail" broker-packet socket "$assignment" >/dev/null
 if "$root/bounty-trail" broker-packet socket "$assignment" >/dev/null 2>&1; then
@@ -43,6 +48,15 @@ packet = json.load(open(path))
 assert packet['assignment_id'] == int(sys.argv[1][1:])
 assert packet['worker'] == 'worker_one'
 assert packet['policy_version'] == 1
+assert packet['broker_supported_methods'] == ['GET', 'HEAD']
+assert packet['request_budget'] == {
+    'max_requests': 2, 'used_requests': 0, 'per_minute': 2
+}
+assert packet['question']['text'] == 'Can it be read?'
+assert packet['observation']['text'] == 'Synthetic route'
+assert packet['tests'] == []
+assert len(packet['scope_rules']) == 2
+assert packet['scope_rules_guidance_only'] is True
 assert 'capability_token' not in packet
 token = open(secret_path).read().strip()
 assert len(token) == 64
@@ -133,6 +147,28 @@ PY
     test ! -e .data/bounty-trail-broker.sock
 }
 
+send_worker_report() {
+    output=$1
+    "$root/bounty-trail" broker-serve-once socket > "$tmp/server.out" \
+        2> "$tmp/server.err" &
+    server_pid=$!
+    python3 - <<'PY'
+import os, time
+for _ in range(100):
+    if os.path.exists('.data/bounty-trail-broker.sock'):
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError('broker socket did not appear')
+PY
+    BOUNTY_TRAIL_BROKER_SOCKET=.data/bounty-trail-broker.sock \
+    BOUNTY_TRAIL_CAPABILITY_FILE=".data/capabilities/socket-${assignment}.token" \
+        "$root/bounty-trail-worker" report "$assignment" worker_one 1 \
+        "A second synthetic note" > "$output"
+    wait "$server_pid"
+    server_pid=
+}
+
 if "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
     https://demo.example.test/api/list >/dev/null 2>&1; then
     echo "worker client ran without its broker and capability" >&2
@@ -158,17 +194,41 @@ send_action "${assignment}$(printf '\t')worker_one" \
 send_action "${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')GET$(printf '\t')https://demo.example.test/api/$(printf '\r')$(printf '\t')$token" \
     "$tmp/socket-control.json"
 send_worker "$tmp/socket-second.json"
+send_action "REPORT$(printf '\t')${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')A synthetic note$(printf '\t')$token" \
+    "$tmp/report-allowed.json"
+send_worker_report "$tmp/report-worker.json"
+send_action "REPORT$(printf '\t')${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')Bad token note$(printf '\t')$(printf '%064d' 0)" \
+    "$tmp/report-bad-token.json"
 send_action "${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')GET$(printf '\t')https://demo.example.test/api/third$(printf '\t')$token" \
     "$tmp/socket-exhausted.json"
 "$root/bounty-trail" broker-revoke socket "$assignment" "Synthetic stop" >/dev/null
 send_action "${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')GET$(printf '\t')https://demo.example.test/api/after-revoke$(printf '\t')$token" \
     "$tmp/socket-revoked.json"
+send_action "REPORT$(printf '\t')${assignment}$(printf '\t')worker_one$(printf '\t')1$(printf '\t')After revoke$(printf '\t')$token" \
+    "$tmp/report-revoked.json"
 "$root/bounty-trail" scope-import socket "$root/examples/scope-policy.csv" >/dev/null
 send_action "${assignment}$(printf '\t')worker_one$(printf '\t')2$(printf '\t')GET$(printf '\t')https://demo.example.test/api/after-policy$(printf '\t')$token" \
     "$tmp/socket-stale.json"
 "$root/bounty-trail" release socket "$assignment" "Synthetic stop" >/dev/null
 send_action "${assignment}$(printf '\t')worker_one$(printf '\t')2$(printf '\t')GET$(printf '\t')https://demo.example.test/api/after-release$(printf '\t')$token" \
     "$tmp/socket-released.json"
+"$root/bounty-trail" broker-reports socket "$assignment" > "$tmp/reports.json"
+"$root/bounty-trail" broker-status socket "$assignment" > "$tmp/report-status.json"
+report_id=$(python3 - "$tmp/reports.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))[0]['id'])
+PY
+)
+"$root/bounty-trail" report-promote socket "P$report_id" \
+    "Reviewed synthetic lead" >/dev/null
+if "$root/bounty-trail" report-promote socket "P$report_id" \
+    "Duplicate lead" >/dev/null 2>&1; then
+    echo "worker report was promoted twice" >&2
+    exit 1
+fi
+"$root/bounty-trail" broker-reports socket "$assignment" > "$tmp/reports-after.json"
+"$root/bounty-trail" asset-map socket > "$tmp/asset-after.json"
+"$root/bounty-trail" export-json socket > "$tmp/items-after.json"
 
 python3 - "$tmp/socket-allowed.json" "$tmp/socket-denied.json" \
     "$tmp/socket-bad-token.json" "$tmp/socket-malformed.json" \
@@ -217,4 +277,44 @@ work = db.execute('SELECT work FROM assignments WHERE id=?',
                   (assignment,)).fetchone()[0]
 assert db.execute('SELECT detail FROM work_events WHERE work=? AND '
                   'action=?', (work, 'capability_revoked')).fetchone()[0] == 'Synthetic stop'
+PY
+
+python3 - "$tmp/report-allowed.json" "$tmp/report-worker.json" \
+    "$tmp/report-bad-token.json" "$tmp/report-revoked.json" \
+    "$tmp/reports.json" "$token" "$tmp/report-status.json" <<'PY'
+import json, sys
+allowed, worker, bad_token, revoked, reports = [
+    json.load(open(path)) for path in sys.argv[1:6]
+]
+assert allowed['saved'] is True and worker['saved'] is True
+assert allowed['network_request_sent'] is False
+assert worker['network_request_sent'] is False
+assert bad_token['saved'] is False
+assert bad_token['reason'] == 'worker capability missing or invalid'
+assert revoked['saved'] is False
+assert revoked['reason'] == 'worker capability missing or invalid'
+assert [item['note'] for item in reports] == [
+    'A synthetic note', 'A second synthetic note'
+]
+assert all(item['worker'] == 'worker_one' for item in reports)
+assert sys.argv[6] not in str(reports)
+assert json.load(open(sys.argv[7]))['worker_report_count'] == 2
+PY
+
+python3 - "$tmp/reports-after.json" "$tmp/asset-after.json" \
+    "$tmp/items-after.json" "$asset" <<'PY'
+import json, sys
+reports = json.load(open(sys.argv[1]))
+promoted = reports[0]['promoted_observation_id']
+assert isinstance(promoted, int)
+assert reports[1]['promoted_observation_id'] is None
+items = json.load(open(sys.argv[3]))
+observation = next(item for item in items if item['id'] == promoted)
+assert observation['kind'] == 'observation'
+assert observation['text'] == 'Reviewed synthetic lead'
+assert 'worker report P' in observation['detail']
+asset_map = json.load(open(sys.argv[2]))
+asset = next(item for item in asset_map['assets']
+             if item['id'] == int(sys.argv[4][1:]))
+assert any(item['id'] == promoted for item in asset['observations'])
 PY

@@ -223,6 +223,10 @@ bool rule_matches(const ScopeRule& rule, const ScopeTarget& target) {
 
 }  // namespace
 
+bool valid_scope_date(const string& date) {
+    return valid_date(date);
+}
+
 ScopeTarget parse_scope_target(const string& method, const string& url) {
     if (!known_method(method)) throw runtime_error("Unsupported HTTP method");
     validate_url_chars(url);

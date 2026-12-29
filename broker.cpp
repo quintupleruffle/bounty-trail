@@ -31,6 +31,8 @@ BrokerResult run_broker_action(const BrokerAction& action,
     } else if (action.policy_version <= 0 ||
                action.policy_version != context.policy_version) {
         result.reason = "policy version changed";
+    } else if (!context.scope_confirmed) {
+        result.reason = "scope review missing or expired";
     } else if (!context.budget_active || context.requests_remaining <= 0) {
         result.reason = "request budget is missing or exhausted";
     } else if (context.rate_remaining <= 0) {

@@ -14,7 +14,7 @@ int main() {
         {2, "deny", "https://demo.example.test", "/api/admin", "GET|HEAD",
          "synthetic brief", "2026-12-12", "2099-12-31"}
     };
-    BrokerContext context{4, "worker_one", true, true, 7, true, 2, 2, rules,
+    BrokerContext context{4, "worker_one", true, true, 7, true, true, 2, 2, rules,
                           "2026-12-12"};
     BrokerAction action{4, "worker_one", 7, "GET",
                         "https://demo.example.test/api/list?token=secret"};
@@ -48,6 +48,11 @@ int main() {
     assert(!result.allowed && transport_calls == 1);
 
     action.policy_version = 7;
+    context.scope_confirmed = false;
+    result = run_broker_action(action, context, audit, transport);
+    assert(!result.allowed && result.reason == "scope review missing or expired" &&
+           transport_calls == 1);
+    context.scope_confirmed = true;
     action.method = "POST";
     result = run_broker_action(action, context, audit, transport);
     assert(!result.allowed && transport_calls == 1);

@@ -141,6 +141,10 @@ public:
             "id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL DEFAULT 0, "
             "imported_at TEXT);"
             "INSERT OR IGNORE INTO scope_policy_meta(id,version) VALUES(1,0);"
+            "CREATE TABLE IF NOT EXISTS scope_confirmations ("
+            "policy_version INTEGER PRIMARY KEY, source_reference TEXT NOT NULL, "
+            "expires_on TEXT NOT NULL, "
+            "confirmed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
             "CREATE TABLE IF NOT EXISTS observed_assets ("
             "id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN "
             "('host','route','repository','other')), locator TEXT NOT NULL, "
@@ -184,6 +188,17 @@ public:
             "CREATE TABLE IF NOT EXISTS broker_protocol_audit ("
             "id INTEGER PRIMARY KEY, reason TEXT NOT NULL, "
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS worker_reports ("
+            "id INTEGER PRIMARY KEY, assignment_id INTEGER NOT NULL "
+            "REFERENCES assignments(id), worker TEXT NOT NULL, "
+            "policy_version INTEGER NOT NULL, note TEXT NOT NULL, "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE INDEX IF NOT EXISTS reports_by_assignment "
+            "ON worker_reports(assignment_id,id);"
+            "CREATE TABLE IF NOT EXISTS report_promotions ("
+            "report_id INTEGER PRIMARY KEY REFERENCES worker_reports(id), "
+            "observation_id INTEGER NOT NULL UNIQUE REFERENCES items(id), "
+            "reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
         );
         } catch (...) {
             sqlite3_close(db_);
@@ -1107,14 +1122,117 @@ int import_scope_policy(Database& db, const fs::path& path) {
     return static_cast<int>(rules.size());
 }
 
-string today_local() {
+string local_date_offset(int days) {
     const time_t now = time(nullptr);
+    if (now == static_cast<time_t>(-1))
+        throw runtime_error("Could not read local date");
     const tm* local = localtime(&now);
     if (!local) throw runtime_error("Could not read local date");
+    tm shifted = *local;
+    shifted.tm_mday += days;
+    shifted.tm_isdst = -1;
+    if (mktime(&shifted) == static_cast<time_t>(-1))
+        throw runtime_error("Could not calculate local date");
     char date[11];
-    if (strftime(date, sizeof(date), "%Y-%m-%d", local) == 0)
+    if (strftime(date, sizeof(date), "%Y-%m-%d", &shifted) == 0)
         throw runtime_error("Could not format local date");
     return date;
+}
+
+string today_local() { return local_date_offset(0); }
+
+bool scope_confirmation_current(Database& db, int version,
+                                const string& today) {
+    if (version <= 0) return false;
+    Statement query(db.raw(),
+        "SELECT expires_on FROM scope_confirmations WHERE policy_version=?");
+    sqlite3_bind_int(query.get(), 1, version);
+    const int step = sqlite3_step(query.get());
+    if (step == SQLITE_DONE) return false;
+    if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+    const string expires = column_text(query.get(), 0);
+    return valid_scope_date(expires) && expires >= today;
+}
+
+void confirm_scope_policy(Database& db, int version,
+                          const string& source_reference,
+                          const string& expires_on) {
+    const string today = today_local();
+    if (!valid_scope_date(expires_on) || expires_on < today)
+        throw runtime_error("Scope confirmation expiry is invalid or past");
+    if (expires_on > local_date_offset(7))
+        throw runtime_error("Scope confirmation cannot last more than seven days");
+    Transaction transaction(db);
+    if (version != scope_policy_version(db))
+        throw runtime_error("Scope policy version changed");
+    const vector<ScopeRule> rules = load_scope_rules(db);
+    if (rules.empty()) throw runtime_error("No scope policy to confirm");
+    for (const ScopeRule& rule : rules) {
+        validate_scope_rule(rule);
+        if (rule.reviewed_on > today || rule.expires_on < expires_on)
+            throw runtime_error("Confirmation outlasts a scope rule or predates its review");
+    }
+    Statement insert(db.raw(),
+        "INSERT INTO scope_confirmations(policy_version,source_reference,"
+        "expires_on) VALUES(?,?,?) "
+        "ON CONFLICT(policy_version) DO UPDATE SET "
+        "source_reference=excluded.source_reference, "
+        "expires_on=excluded.expires_on, confirmed_at=CURRENT_TIMESTAMP");
+    sqlite3_bind_int(insert.get(), 1, version);
+    bind_text(insert.get(), 2, source_reference);
+    bind_text(insert.get(), 3, expires_on);
+    done(db, insert.get());
+    transaction.commit();
+    cout << "Scope policy " << version << " confirmed through " << expires_on << '\n';
+}
+
+void print_scope_status(Database& db) {
+    const int version = scope_policy_version(db);
+    const bool current = scope_confirmation_current(db, version, today_local());
+    string source_reference;
+    string expires_on;
+    string confirmed_at;
+    bool confirmed = false;
+    {
+        Statement query(db.raw(),
+            "SELECT source_reference,expires_on,confirmed_at "
+            "FROM scope_confirmations WHERE policy_version=?");
+        sqlite3_bind_int(query.get(), 1, version);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW) {
+            confirmed = true;
+            source_reference = column_text(query.get(), 0);
+            expires_on = column_text(query.get(), 1);
+            confirmed_at = column_text(query.get(), 2);
+        } else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    cout << "{\"policy_version\":" << version
+         << ",\"rule_count\":" << load_scope_rules(db).size()
+         << ",\"confirmed\":" << (confirmed ? "true" : "false")
+         << ",\"current\":" << (current ? "true" : "false")
+         << ",\"source_reference\":" << json_escape(source_reference)
+         << ",\"expires_on\":" << json_escape(expires_on)
+         << ",\"confirmed_at\":" << json_escape(confirmed_at)
+         << ",\"network_request_sent\":false}\n";
+}
+
+void print_scope_rules(Database& db) {
+    const vector<ScopeRule> rules = load_scope_rules(db);
+    cout << "{\"policy_version\":" << scope_policy_version(db)
+         << ",\"rules\":[";
+    for (size_t i = 0; i < rules.size(); ++i) {
+        const ScopeRule& rule = rules[i];
+        if (i) cout << ',';
+        cout << "{\"id\":" << rule.id
+             << ",\"effect\":" << json_escape(rule.effect)
+             << ",\"origin\":" << json_escape(rule.origin)
+             << ",\"path_prefix\":" << json_escape(rule.path_prefix)
+             << ",\"methods\":" << json_escape(rule.methods)
+             << ",\"source\":" << json_escape(rule.source)
+             << ",\"reviewed_on\":" << json_escape(rule.reviewed_on)
+             << ",\"expires_on\":" << json_escape(rule.expires_on) << '}';
+    }
+    cout << "],\"network_request_sent\":false}\n";
 }
 
 bool print_scope_check(Database& db, const string& method, const string& url) {
@@ -1225,6 +1343,8 @@ void set_broker_budget(Database& db, int assignment_id, int max_requests,
         throw runtime_error("Assignment is not active");
     const int version = scope_policy_version(db);
     if (version <= 0) throw runtime_error("Import scope before setting a budget");
+    if (!scope_confirmation_current(db, version, today_local()))
+        throw runtime_error("Confirm current scope before setting a budget");
     Statement insert(db.raw(),
         "INSERT INTO broker_limits(assignment_id,policy_version,max_requests,"
         "max_per_minute) VALUES(?,?,?,?)");
@@ -1295,22 +1415,56 @@ void write_private_file(const fs::path& path, const string& data) {
 }
 
 void save_broker_packet(Database& db, const string& program, int assignment_id) {
+    Transaction transaction(db);
     const Assignment assignment = require_assignment(db, assignment_id);
     const Work work = require_work(db, assignment.work);
     if (assignment.state != "active" || work.state != "assigned")
         throw runtime_error("Assignment is not active");
-    Statement query(db.raw(),
-        "SELECT policy_version,token,revoked FROM broker_capabilities "
-        "WHERE assignment_id=?");
-    sqlite3_bind_int(query.get(), 1, assignment_id);
-    if (sqlite3_step(query.get()) != SQLITE_ROW)
-        throw runtime_error("Set a broker budget before writing its packet");
-    const int version = sqlite3_column_int(query.get(), 0);
+    int version = 0;
+    string token;
+    {
+        Statement query(db.raw(),
+            "SELECT policy_version,token,revoked FROM broker_capabilities "
+            "WHERE assignment_id=?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        if (sqlite3_step(query.get()) != SQLITE_ROW)
+            throw runtime_error("Set a broker budget before writing its packet");
+        version = sqlite3_column_int(query.get(), 0);
+        token = column_text(query.get(), 1);
+        if (sqlite3_column_int(query.get(), 2) != 0)
+            throw runtime_error("Assignment capability was revoked");
+    }
     if (version != scope_policy_version(db))
         throw runtime_error("Assignment capability uses an old policy");
-    if (sqlite3_column_int(query.get(), 2) != 0)
-        throw runtime_error("Assignment capability was revoked");
-    const string token = column_text(query.get(), 1);
+    if (!scope_confirmation_current(db, version, today_local()))
+        throw runtime_error("Scope review is missing or expired");
+    int max_requests = 0;
+    int requests_used = 0;
+    int per_minute = 0;
+    {
+        Statement budget(db.raw(),
+            "SELECT max_requests,used_requests,max_per_minute "
+            "FROM broker_limits WHERE assignment_id=? AND policy_version=?");
+        sqlite3_bind_int(budget.get(), 1, assignment_id);
+        sqlite3_bind_int(budget.get(), 2, version);
+        if (sqlite3_step(budget.get()) != SQLITE_ROW)
+            throw runtime_error("Current request budget is missing");
+        max_requests = sqlite3_column_int(budget.get(), 0);
+        requests_used = sqlite3_column_int(budget.get(), 1);
+        per_minute = sqlite3_column_int(budget.get(), 2);
+    }
+    string review_expires_on;
+    {
+        Statement review(db.raw(),
+            "SELECT expires_on FROM scope_confirmations WHERE policy_version=?");
+        sqlite3_bind_int(review.get(), 1, version);
+        if (sqlite3_step(review.get()) != SQLITE_ROW)
+            throw runtime_error("Scope review is missing");
+        review_expires_on = column_text(review.get(), 0);
+    }
+    const vector<ScopeRule> rules = load_scope_rules(db);
+    if (rules.empty()) throw runtime_error("Scope policy has no rules");
+    for (const ScopeRule& rule : rules) validate_scope_rule(rule);
     const fs::path packet_directory = fs::path(".data") / "packets";
     const fs::path capability_directory = fs::path(".data") / "capabilities";
     private_directory(packet_directory);
@@ -1319,28 +1473,98 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
     const fs::path packet_path = packet_directory / (stem + ".json");
     const fs::path capability_path = capability_directory / (stem + ".token");
     int observation_id = 0;
+    string question_text;
     {
         Statement question(db.raw(),
-            "SELECT parent FROM items WHERE id=? AND kind='question'");
+            "SELECT parent,text FROM items WHERE id=? AND kind='question'");
         sqlite3_bind_int(question.get(), 1, work.question);
         if (sqlite3_step(question.get()) != SQLITE_ROW)
             throw runtime_error("Work question is missing");
         observation_id = sqlite3_column_int(question.get(), 0);
+        question_text = column_text(question.get(), 1);
+    }
+    string observation_text;
+    string observation_source;
+    {
+        Statement observation(db.raw(),
+            "SELECT text,detail FROM items WHERE id=? AND kind='observation'");
+        sqlite3_bind_int(observation.get(), 1, observation_id);
+        if (sqlite3_step(observation.get()) != SQLITE_ROW)
+            throw runtime_error("Source observation is missing");
+        observation_text = column_text(observation.get(), 0);
+        observation_source = column_text(observation.get(), 1);
     }
     ostringstream packet;
-    packet << "{\"offline_only\":true,\"assignment_id\":" << assignment_id
+    packet << "{\"offline_only\":true,\"recorded_content_untrusted\":true,"
+              "\"scope_rules_guidance_only\":true,\"assignment_id\":" << assignment_id
            << ",\"worker\":" << json_escape(assignment.worker)
            << ",\"policy_version\":" << version
+           << ",\"scope_review_expires_on\":" << json_escape(review_expires_on)
+           << ",\"broker_supported_methods\":[\"GET\",\"HEAD\"]"
+           << ",\"request_budget\":{\"max_requests\":" << max_requests
+           << ",\"used_requests\":" << requests_used
+           << ",\"per_minute\":" << per_minute << '}'
            << ",\"task\":" << json_escape(work.task)
            << ",\"why\":" << json_escape(work.why)
+           << ",\"question\":{\"id\":" << work.question
+           << ",\"text\":" << json_escape(question_text)
+           << "},\"observation\":{\"id\":" << observation_id
+           << ",\"text\":" << json_escape(observation_text)
+           << ",\"source\":" << json_escape(observation_source)
+           << "}"
            << ",\"observed_assets_unverified\":";
     print_observed_asset_links(db, observation_id, packet);
-    packet << "}\n";
-    write_private_file(packet_path, packet.str());
+    packet << ",\"tests\":[";
+    {
+        Statement tests(db.raw(),
+            "SELECT t.id,t.text,t.detail,r.id,r.status,r.text,r.detail "
+            "FROM items t LEFT JOIN items r ON r.parent=t.id AND r.kind='result' "
+            "WHERE t.kind='test' AND t.parent=? ORDER BY t.id");
+        sqlite3_bind_int(tests.get(), 1, work.question);
+        bool first = true;
+        int step = SQLITE_OK;
+        while ((step = sqlite3_step(tests.get())) == SQLITE_ROW) {
+            if (!first) packet << ',';
+            first = false;
+            packet << "{\"id\":" << sqlite3_column_int(tests.get(), 0)
+                   << ",\"plan\":" << json_escape(column_text(tests.get(), 1))
+                   << ",\"expected\":" << json_escape(column_text(tests.get(), 2))
+                   << ",\"result\":";
+            if (sqlite3_column_type(tests.get(), 3) == SQLITE_NULL) packet << "null";
+            else packet << "{\"id\":" << sqlite3_column_int(tests.get(), 3)
+                        << ",\"status\":" << json_escape(column_text(tests.get(), 4))
+                        << ",\"note\":" << json_escape(column_text(tests.get(), 5))
+                        << ",\"evidence\":" << json_escape(column_text(tests.get(), 6))
+                        << '}';
+            packet << '}';
+        }
+        if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    packet << "],\"scope_rules\":[";
+    for (size_t i = 0; i < rules.size(); ++i) {
+        const ScopeRule& rule = rules[i];
+        if (i) packet << ',';
+        packet << "{\"effect\":" << json_escape(rule.effect)
+               << ",\"origin\":" << json_escape(rule.origin)
+               << ",\"path_prefix\":" << json_escape(rule.path_prefix)
+               << ",\"methods\":" << json_escape(rule.methods)
+               << ",\"source\":" << json_escape(rule.source)
+               << ",\"expires_on\":" << json_escape(rule.expires_on)
+               << '}';
+    }
+    packet << "]}\n";
+    const string packet_text = packet.str();
+    if (packet_text.size() > 64 * 1024)
+        throw runtime_error("Worker packet is too large");
+    write_private_file(packet_path, packet_text);
+    bool capability_written = false;
     try {
         write_private_file(capability_path, token + '\n');
+        capability_written = true;
+        transaction.commit();
     } catch (...) {
         unlink(packet_path.c_str());
+        if (capability_written) unlink(capability_path.c_str());
         throw;
     }
     cout << "Saved private packet " << packet_path << '\n';
@@ -1353,8 +1577,10 @@ bool simulate_broker_action(Database& db, int assignment_id,
                             ostream& output) {
     Transaction transaction(db);
     BrokerContext context{assignment_id, "", false, !require_capability,
-                          scope_policy_version(db), false, 0, 0,
+                          scope_policy_version(db), false, false, 0, 0,
                           load_scope_rules(db), today_local()};
+    context.scope_confirmed = scope_confirmation_current(
+        db, context.policy_version, context.today);
     const time_t now = time(nullptr);
     if (now == static_cast<time_t>(-1))
         throw runtime_error("Could not read current time");
@@ -1468,7 +1694,7 @@ struct SocketProposal {
     string capability;
 };
 
-SocketProposal parse_socket_action(const string& line) {
+vector<string> socket_fields(const string& line) {
     vector<string> fields;
     size_t start = 0;
     while (true) {
@@ -1479,17 +1705,81 @@ SocketProposal parse_socket_action(const string& line) {
         start = separator + 1;
         if (fields.size() > 6) break;
     }
-    if (fields.size() != 6 || !valid_name(fields[1]))
+    if (fields.size() != 6)
+        throw runtime_error("Invalid broker message fields");
+    return fields;
+}
+
+SocketProposal parse_socket_action(const string& line) {
+    const vector<string> fields = socket_fields(line);
+    if (!valid_name(fields[1]))
         throw runtime_error("Invalid broker action fields");
     return {{record_id(fields[0], 'A'), fields[1],
              number_arg(fields[2], 0, INT_MAX, "policy version"),
              fields[3], fields[4]}, fields[5]};
 }
 
+string save_worker_report(Database& db, const string& line) {
+    const vector<string> fields = socket_fields(line);
+    if (fields[0] != "REPORT" || !valid_name(fields[2]) ||
+        !valid_text(fields[4], 500))
+        throw runtime_error("Invalid worker report fields");
+    const int assignment_id = record_id(fields[1], 'A');
+    const int version = number_arg(fields[3], 1, INT_MAX, "policy version");
+    Transaction transaction(db);
+    const Assignment assignment = require_assignment(db, assignment_id);
+    const Work work = require_work(db, assignment.work);
+    string reason;
+    if (assignment.state != "active" || work.state != "assigned")
+        reason = "assignment is not active";
+    else if (assignment.worker != fields[2])
+        reason = "worker does not own assignment";
+    else if (version != scope_policy_version(db))
+        reason = "policy version changed";
+    else {
+        Statement capability(db.raw(),
+            "SELECT policy_version,token,revoked FROM broker_capabilities "
+            "WHERE assignment_id=?");
+        sqlite3_bind_int(capability.get(), 1, assignment_id);
+        const int step = sqlite3_step(capability.get());
+        if (step == SQLITE_DONE) reason = "worker capability missing or invalid";
+        else if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+        else if (sqlite3_column_int(capability.get(), 0) != version ||
+                 sqlite3_column_int(capability.get(), 2) != 0 ||
+                 !same_capability(column_text(capability.get(), 1), fields[5]))
+            reason = "worker capability missing or invalid";
+    }
+    if (reason.empty()) {
+        Statement count(db.raw(),
+            "SELECT COUNT(*) FROM worker_reports WHERE assignment_id=?");
+        sqlite3_bind_int(count.get(), 1, assignment_id);
+        if (sqlite3_step(count.get()) != SQLITE_ROW)
+            throw runtime_error(sqlite3_errmsg(db.raw()));
+        if (sqlite3_column_int(count.get(), 0) >= 50)
+            reason = "worker report limit reached";
+    }
+    if (reason.empty()) {
+        Statement insert(db.raw(),
+            "INSERT INTO worker_reports(assignment_id,worker,policy_version,note) "
+            "VALUES(?,?,?,?)");
+        sqlite3_bind_int(insert.get(), 1, assignment_id);
+        bind_text(insert.get(), 2, fields[2]);
+        sqlite3_bind_int(insert.get(), 3, version);
+        bind_text(insert.get(), 4, fields[4]);
+        done(db, insert.get());
+    }
+    transaction.commit();
+    return string("{\"saved\":") + (reason.empty() ? "true" : "false") +
+           ",\"reason\":" + json_escape(reason.empty() ? "report saved" : reason) +
+           ",\"network_request_sent\":false}\n";
+}
+
 void serve_broker_simulation(Database& db, int max_actions, int idle_seconds) {
     serve_broker_actions(".data/bounty-trail-broker.sock", max_actions,
         idle_seconds,
         [&](const string& line) {
+            if (line.rfind("REPORT\t", 0) == 0)
+                return save_worker_report(db, line);
             const SocketProposal proposal = parse_socket_action(line);
             ostringstream response;
             simulate_broker_action(db, proposal.action.assignment_id,
@@ -1505,6 +1795,96 @@ void serve_broker_simulation(Database& db, int max_actions, int idle_seconds) {
                 "VALUES('invalid or failed broker request')");
             done(db, insert.get());
         });
+}
+
+void promote_worker_report(Database& db, int report_id,
+                           const string& reviewed_observation) {
+    Transaction transaction(db);
+    int assignment_id = 0;
+    int question_id = 0;
+    {
+        Statement report(db.raw(),
+            "SELECT r.assignment_id,w.question FROM worker_reports r "
+            "JOIN assignments a ON a.id=r.assignment_id "
+            "JOIN work_items w ON w.id=a.work WHERE r.id=?");
+        sqlite3_bind_int(report.get(), 1, report_id);
+        const int step = sqlite3_step(report.get());
+        if (step == SQLITE_DONE)
+            throw runtime_error("Worker report was not found");
+        if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+        assignment_id = sqlite3_column_int(report.get(), 0);
+        question_id = sqlite3_column_int(report.get(), 1);
+    }
+    {
+        Statement existing(db.raw(),
+            "SELECT observation_id FROM report_promotions WHERE report_id=?");
+        sqlite3_bind_int(existing.get(), 1, report_id);
+        const int step = sqlite3_step(existing.get());
+        if (step == SQLITE_ROW)
+            throw runtime_error("Worker report was already promoted");
+        if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    int source_observation = 0;
+    {
+        Statement question(db.raw(),
+            "SELECT parent FROM items WHERE id=? AND kind='question'");
+        sqlite3_bind_int(question.get(), 1, question_id);
+        const int step = sqlite3_step(question.get());
+        if (step == SQLITE_DONE)
+            throw runtime_error("Worker report question is missing");
+        if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+        source_observation = sqlite3_column_int(question.get(), 0);
+    }
+    const string source = "reviewed worker report P" + to_string(report_id) +
+                          " from A" + to_string(assignment_id);
+    const int observation = db.add("observation", 0, "noted",
+                                    reviewed_observation, source);
+    {
+        Statement promotion(db.raw(),
+            "INSERT INTO report_promotions(report_id,observation_id) VALUES(?,?)");
+        sqlite3_bind_int(promotion.get(), 1, report_id);
+        sqlite3_bind_int(promotion.get(), 2, observation);
+        done(db, promotion.get());
+    }
+    {
+        Statement links(db.raw(),
+            "INSERT OR IGNORE INTO asset_observations(asset,observation) "
+            "SELECT asset,? FROM asset_observations WHERE observation=?");
+        sqlite3_bind_int(links.get(), 1, observation);
+        sqlite3_bind_int(links.get(), 2, source_observation);
+        done(db, links.get());
+    }
+    transaction.commit();
+    cout << "O" << observation << " added from worker report P"
+         << report_id << '\n';
+}
+
+void print_worker_reports(Database& db, int assignment_id) {
+    require_assignment(db, assignment_id);
+    Statement query(db.raw(),
+        "SELECT r.id,r.worker,r.policy_version,r.note,r.created,p.observation_id "
+        "FROM worker_reports r LEFT JOIN report_promotions p ON p.report_id=r.id "
+        "WHERE r.assignment_id=? ORDER BY r.id");
+    sqlite3_bind_int(query.get(), 1, assignment_id);
+    cout << '[';
+    int step = SQLITE_OK;
+    bool first = true;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        if (!first) cout << ',';
+        first = false;
+        cout << "{\"id\":" << sqlite3_column_int(query.get(), 0)
+             << ",\"assignment_id\":" << assignment_id
+             << ",\"worker\":" << json_escape(column_text(query.get(), 1))
+             << ",\"policy_version\":" << sqlite3_column_int(query.get(), 2)
+             << ",\"note\":" << json_escape(column_text(query.get(), 3))
+             << ",\"created\":" << json_escape(column_text(query.get(), 4))
+             << ",\"promoted_observation_id\":";
+        if (sqlite3_column_type(query.get(), 5) == SQLITE_NULL) cout << "null";
+        else cout << sqlite3_column_int(query.get(), 5);
+        cout << '}';
+    }
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    cout << "]\n";
 }
 
 void print_broker_audit(Database& db, int assignment_id) {
@@ -1537,11 +1917,29 @@ void print_broker_audit(Database& db, int assignment_id) {
     cout << "]\n";
 }
 
-void print_broker_status(Database& db, int assignment_id) {
+bool owned_private_directory(const fs::path& path) {
+    struct stat status{};
+    return lstat(path.c_str(), &status) == 0 && S_ISDIR(status.st_mode) &&
+           status.st_uid == geteuid() && (status.st_mode & 0777) == 0700;
+}
+
+bool private_regular_file(const fs::path& path, uintmax_t max_size) {
+    if (!owned_private_directory(path.parent_path()) ||
+        !owned_private_directory(path.parent_path().parent_path()))
+        return false;
+    struct stat status{};
+    return lstat(path.c_str(), &status) == 0 && S_ISREG(status.st_mode) &&
+           status.st_uid == geteuid() && (status.st_mode & 0777) == 0600 &&
+           status.st_size > 0 && static_cast<uintmax_t>(status.st_size) <= max_size;
+}
+
+void print_broker_status(Database& db, const string& program, int assignment_id) {
     Transaction transaction(db);
     const Assignment assignment = require_assignment(db, assignment_id);
     const Work work = require_work(db, assignment.work);
     const int current_policy = scope_policy_version(db);
+    const bool scope_confirmed = scope_confirmation_current(
+        db, current_policy, today_local());
     int budget_policy = 0;
     int max_requests = 0;
     int used_requests = 0;
@@ -1564,9 +1962,10 @@ void print_broker_status(Database& db, int assignment_id) {
     bool capability_configured = false;
     bool capability_revoked = false;
     int capability_policy = 0;
+    string capability_token;
     {
         Statement query(db.raw(),
-            "SELECT policy_version,revoked FROM broker_capabilities "
+            "SELECT policy_version,revoked,token FROM broker_capabilities "
             "WHERE assignment_id=?");
         sqlite3_bind_int(query.get(), 1, assignment_id);
         const int step = sqlite3_step(query.get());
@@ -1574,6 +1973,7 @@ void print_broker_status(Database& db, int assignment_id) {
             capability_configured = true;
             capability_policy = sqlite3_column_int(query.get(), 0);
             capability_revoked = sqlite3_column_int(query.get(), 1) != 0;
+            capability_token = column_text(query.get(), 2);
         } else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
     }
     const time_t now = time(nullptr);
@@ -1591,6 +1991,56 @@ void print_broker_status(Database& db, int assignment_id) {
             throw runtime_error(sqlite3_errmsg(db.raw()));
         recent_requests = sqlite3_column_int(query.get(), 0);
     }
+    int report_count = 0;
+    {
+        Statement query(db.raw(),
+            "SELECT COUNT(*) FROM worker_reports WHERE assignment_id=?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        if (sqlite3_step(query.get()) != SQLITE_ROW)
+            throw runtime_error(sqlite3_errmsg(db.raw()));
+        report_count = sqlite3_column_int(query.get(), 0);
+    }
+    const string stem = program + "-A" + to_string(assignment_id);
+    const fs::path packet_path = fs::path(".data/packets") / (stem + ".json");
+    const fs::path token_path = fs::path(".data/capabilities") / (stem + ".token");
+    const bool packet_present = private_regular_file(packet_path, 64 * 1024);
+    const bool token_present = private_regular_file(token_path, 65);
+    bool token_matches = false;
+    if (token_present && capability_configured) {
+        ifstream file(token_path, ios::binary);
+        string supplied((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+        if (file.good() || file.eof()) {
+            if (supplied.size() == 65 && supplied.back() == '\n') supplied.pop_back();
+            token_matches = same_capability(capability_token, supplied);
+        }
+    }
+    bool rules_current = false;
+    try {
+        const vector<ScopeRule> rules = load_scope_rules(db);
+        rules_current = !rules.empty();
+        const string today = today_local();
+        for (const ScopeRule& rule : rules) {
+            validate_scope_rule(rule);
+            if (rule.reviewed_on > today || rule.expires_on < today)
+                rules_current = false;
+        }
+    } catch (const exception&) { rules_current = false; }
+    vector<string> blockers;
+    if (assignment.state != "active" || work.state != "assigned")
+        blockers.push_back("assignment_inactive");
+    if (!scope_confirmed) blockers.push_back("scope_review_missing_or_expired");
+    if (!rules_current) blockers.push_back("scope_rules_missing_or_expired");
+    if (!budget_configured) blockers.push_back("budget_missing");
+    else if (budget_policy != current_policy) blockers.push_back("budget_policy_stale");
+    else if (used_requests >= max_requests) blockers.push_back("budget_exhausted");
+    else if (recent_requests >= per_minute) blockers.push_back("rate_limit_active");
+    if (!capability_configured) blockers.push_back("capability_missing");
+    else if (capability_policy != current_policy)
+        blockers.push_back("capability_policy_stale");
+    else if (capability_revoked) blockers.push_back("capability_revoked");
+    if (!packet_present) blockers.push_back("packet_missing_or_unsafe");
+    if (!token_present || !token_matches)
+        blockers.push_back("capability_file_missing_or_invalid");
     transaction.commit();
     cout << "{\"assignment_id\":" << assignment_id
          << ",\"worker\":" << json_escape(assignment.worker)
@@ -1598,6 +2048,15 @@ void print_broker_status(Database& db, int assignment_id) {
          << (assignment.state == "active" && work.state == "assigned"
              ? "true" : "false")
          << ",\"current_policy_version\":" << current_policy
+         << ",\"scope_confirmed\":" << (scope_confirmed ? "true" : "false")
+         << ",\"worker_report_count\":" << report_count
+         << ",\"worker_setup_ready\":" << (blockers.empty() ? "true" : "false")
+         << ",\"readiness_blockers\":[";
+    for (size_t i = 0; i < blockers.size(); ++i) {
+        if (i) cout << ',';
+        cout << json_escape(blockers[i]);
+    }
+    cout << ']'
          << ",\"budget\":{\"configured\":"
          << (budget_configured ? "true" : "false")
          << ",\"policy_version\":" << budget_policy
@@ -1685,6 +2144,35 @@ void print_coverage(const vector<Item>& items) {
     }
 }
 
+void print_candidates(const vector<Item>& items) {
+    cout << "{\"verified_findings\":false,\"candidates\":[";
+    bool first = true;
+    for (const Item& result : items) {
+        if (result.kind != "result" || result.status != "unexpected") continue;
+        const Item* test = find_item(items, result.parent);
+        const Item* question = test ? find_item(items, test->parent) : nullptr;
+        const Item* observation = question ? find_item(items, question->parent) : nullptr;
+        if (!test || test->kind != "test" || !question ||
+            question->kind != "question" || !observation ||
+            observation->kind != "observation")
+            throw runtime_error("Unexpected result has an incomplete record");
+        if (!first) cout << ',';
+        first = false;
+        cout << "{\"result_id\":" << result.id
+             << ",\"note\":" << json_escape(result.text)
+             << ",\"evidence\":" << json_escape(result.detail)
+             << ",\"test_id\":" << test->id
+             << ",\"test\":" << json_escape(test->text)
+             << ",\"expected\":" << json_escape(test->detail)
+             << ",\"question_id\":" << question->id
+             << ",\"question\":" << json_escape(question->text)
+             << ",\"observation_id\":" << observation->id
+             << ",\"observation\":" << json_escape(observation->text)
+             << '}';
+    }
+    cout << "]}\n";
+}
+
 void print_handoff(const vector<Item>& items) {
     cout << "# Research handoff\n\n## Scope notes\n";
     for (const Item& item : items)
@@ -1751,6 +2239,9 @@ void usage() {
             "<expected|unexpected|blocked|inconclusive> <note> [evidence-path]\n"
          << "  bounty-trail import-routes <program> <routes.csv> <exact-host>\n"
          << "  bounty-trail scope-import <program> <policy.csv>\n"
+         << "  bounty-trail scope-confirm <program> <policy-version> <brief-reference> <expires-on>\n"
+         << "  bounty-trail scope-status <program>\n"
+         << "  bounty-trail scope-rules <program>\n"
          << "  bounty-trail scope-check <program> <METHOD> <http(s)-url>\n"
          << "  bounty-trail scope-batch <program> <requests.csv>\n"
          << "  bounty-trail broker-budget <program> <A-id> <max-requests> <per-minute>\n"
@@ -1760,6 +2251,8 @@ void usage() {
          << "  bounty-trail broker-serve-once <program>\n"
          << "  bounty-trail broker-serve <program> <max-actions-1-100> [idle-seconds-1-300]\n"
          << "  bounty-trail broker-audit <program> <A-id>\n"
+         << "  bounty-trail broker-reports <program> <A-id>\n"
+         << "  bounty-trail report-promote <program> <P-id> <reviewed-observation>\n"
          << "  bounty-trail broker-status <program> <A-id>\n"
          << "  bounty-trail asset-add <program> <host|route|repository|other> <locator> <source>\n"
          << "  bounty-trail assets <program>\n"
@@ -1775,6 +2268,7 @@ void usage() {
          << "  bounty-trail requeue <program> <W-id> <reason>\n"
          << "  bounty-trail history <program> <W-id>\n"
          << "  bounty-trail coverage <program>\n"
+         << "  bounty-trail candidates <program>\n"
          << "  bounty-trail handoff <program>\n"
          << "  bounty-trail export-json <program>\n";
 }
@@ -1838,6 +2332,15 @@ int main(int argc, char* argv[]) {
         } else if (command == "scope-import" && argc == 4) {
             cout << "Imported " << import_scope_policy(db, argv[3])
                  << " scope rules\n";
+        } else if (command == "scope-confirm" && argc == 6 &&
+                   valid_text(argv[4], 500)) {
+            confirm_scope_policy(db,
+                number_arg(argv[3], 1, INT_MAX, "policy version"),
+                argv[4], argv[5]);
+        } else if (command == "scope-status" && argc == 3) {
+            print_scope_status(db);
+        } else if (command == "scope-rules" && argc == 3) {
+            print_scope_rules(db);
         } else if (command == "scope-check" && argc == 5) {
             return print_scope_check(db, argv[3], argv[4]) ? 0 : 2;
         } else if (command == "scope-batch" && argc == 4) {
@@ -1864,8 +2367,13 @@ int main(int argc, char* argv[]) {
                 argc == 5 ? number_arg(argv[4], 1, 300, "broker idle seconds") : 60);
         } else if (command == "broker-audit" && argc == 4) {
             print_broker_audit(db, record_id(argv[3], 'A'));
+        } else if (command == "broker-reports" && argc == 4) {
+            print_worker_reports(db, record_id(argv[3], 'A'));
+        } else if (command == "report-promote" && argc == 5 &&
+                   valid_text(argv[4])) {
+            promote_worker_report(db, record_id(argv[3], 'P'), argv[4]);
         } else if (command == "broker-status" && argc == 4) {
-            print_broker_status(db, record_id(argv[3], 'A'));
+            print_broker_status(db, name, record_id(argv[3], 'A'));
         } else if (command == "asset-add" && argc == 6 &&
                    valid_text(argv[4]) && valid_text(argv[5], 500)) {
             const string kind = argv[3];
@@ -1913,6 +2421,8 @@ int main(int argc, char* argv[]) {
             print_history(db, record_id(argv[3], 'W'));
         } else if (command == "coverage" && argc == 3) {
             print_coverage(items);
+        } else if (command == "candidates" && argc == 3) {
+            print_candidates(items);
         } else if (command == "handoff" && argc == 3) {
             print_handoff(items);
         } else if (command == "export-json" && argc == 3) {

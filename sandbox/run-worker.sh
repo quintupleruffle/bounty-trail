@@ -27,6 +27,9 @@ case "$digest" in
 esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+case "$root" in
+    *,* ) echo "worker path cannot contain a comma" >&2; exit 1 ;;
+esac
 if [ -L "$root/.data" ] || [ -L "$root/.data/packets" ] ||
    [ -L "$root/.data/capabilities" ]; then
     echo "worker data directories cannot be symlinks" >&2
@@ -69,14 +72,34 @@ if [ ! -w "$socket" ]; then
     echo "local broker socket must be accessible to this user" >&2
     exit 1
 fi
-if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker is needed to run the worker sandbox" >&2
-    exit 1
-fi
+file_mode() {
+    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null
+}
+file_owner() {
+    stat -f '%u' "$1" 2>/dev/null || stat -c '%u' "$1" 2>/dev/null
+}
 worker_uid=$(id -u)
 worker_gid=$(id -g)
 if [ "$worker_uid" -eq 0 ]; then
     echo "run the worker launcher as a non-root user" >&2
+    exit 1
+fi
+for directory in "$root/.data" "$root/.data/packets" "$root/.data/capabilities"; do
+    if [ "$(file_mode "$directory")" != 700 ] ||
+       [ "$(file_owner "$directory")" != "$worker_uid" ]; then
+        echo "worker data directories must be owned by this user and mode 700" >&2
+        exit 1
+    fi
+done
+for private_file in "$packet" "$capability" "$socket"; do
+    if [ "$(file_mode "$private_file")" != 600 ] ||
+       [ "$(file_owner "$private_file")" != "$worker_uid" ]; then
+        echo "worker files and socket must be owned by this user and mode 600" >&2
+        exit 1
+    fi
+done
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Docker is needed to run the worker sandbox" >&2
     exit 1
 fi
 

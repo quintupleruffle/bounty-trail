@@ -21,6 +21,7 @@ struct BrokerContext {
     bool assignment_active;
     bool capability_valid;
     int policy_version;
+    bool scope_confirmed;
     bool budget_active;
     int requests_remaining;
     int rate_remaining;

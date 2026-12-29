@@ -5,6 +5,11 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
+review_until=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=7))')
+too_late=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=8))')
+rule_until=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=1))')
+after_rule=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=2))')
+today=$(python3 -c 'from datetime import date; print(date.today())')
 
 "$root/bounty-trail" init lab
 "$root/bounty-trail" scope lab "Only the demo host is in scope"
@@ -93,6 +98,43 @@ assert sys.argv[3] in packet["recorded_scope_notes_unverified"]
 ' "$mid_assignment" "$mid_work" "$safe_note"
 
 "$root/bounty-trail" scope-import lab "$root/examples/scope-policy.csv" >/dev/null
+"$root/bounty-trail" scope-rules lab | python3 -c '
+import json, sys
+policy = json.load(sys.stdin)
+assert policy["policy_version"] == 1
+assert policy["network_request_sent"] is False
+assert len(policy["rules"]) == 2
+assert {rule["effect"] for rule in policy["rules"]} == {"allow", "deny"}
+assert all(rule["source"] == "Synthetic program brief" for rule in policy["rules"])
+'
+if "$root/bounty-trail" broker-budget lab "$mid_assignment" 1 1 >/dev/null 2>&1; then
+    echo "broker budget was set without scope confirmation" >&2
+    exit 1
+fi
+if "$root/bounty-trail" scope-confirm lab 1 "synthetic brief" 2020-01-01 >/dev/null 2>&1; then
+    echo "expired scope confirmation was accepted" >&2
+    exit 1
+fi
+if "$root/bounty-trail" scope-confirm lab 1 "synthetic brief" "$too_late" >/dev/null 2>&1; then
+    echo "scope confirmation lasted more than seven days" >&2
+    exit 1
+fi
+printf 'effect,origin,path_prefix,methods,source,reviewed_on,expires_on\nallow,https://short.example.test,/,GET,synthetic,%s,%s\n' \
+    "$today" "$rule_until" > "$tmp/short-scope.csv"
+"$root/bounty-trail" init short_review >/dev/null
+"$root/bounty-trail" scope-import short_review "$tmp/short-scope.csv" >/dev/null
+if "$root/bounty-trail" scope-confirm short_review 1 "synthetic brief" "$after_rule" >/dev/null 2>&1; then
+    echo "scope confirmation outlasted its rules" >&2
+    exit 1
+fi
+"$root/bounty-trail" scope-confirm lab 1 "synthetic brief" "$review_until" >/dev/null
+"$root/bounty-trail" scope-confirm lab 1 "reviewed brief again" "$review_until" >/dev/null
+"$root/bounty-trail" scope-status lab | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["current"] is True
+assert status["source_reference"] == "reviewed brief again"
+'
 "$root/bounty-trail" broker-budget lab "$mid_assignment" 1 1 >/dev/null
 if "$root/bounty-trail" broker-budget lab "$mid_assignment" 2 2 >/dev/null 2>&1; then
     echo "broker budget could be reset on the same assignment" >&2
@@ -189,6 +231,11 @@ assert db.execute('SELECT used_requests FROM broker_limits WHERE assignment_id=?
 PY
 
 "$root/bounty-trail" scope-import lab "$root/examples/scope-policy.csv" >/dev/null
+if "$root/bounty-trail" scope-confirm lab 1 "synthetic brief" "$review_until" >/dev/null 2>&1; then
+    echo "old scope version was confirmed" >&2
+    exit 1
+fi
+"$root/bounty-trail" scope-confirm lab 2 "synthetic brief" "$review_until" >/dev/null
 if "$root/bounty-trail" broker-simulate lab "$low_assignment" worker_two 1 GET \
     https://demo.example.test/api/after-update > "$tmp/stale-policy.json"; then
     echo "broker accepted an old policy version" >&2
@@ -453,5 +500,31 @@ printf '# legacy\n\n## Observations\n\n- An old note\n' > .data/legacy.md
 "$root/bounty-trail" init legacy | grep -q "imported 1 legacy notes"
 "$root/bounty-trail" export-json legacy | grep -q "An old note"
 test -f .data/legacy.md
+
+"$root/bounty-trail" candidates lab | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+assert report == {"verified_findings": False, "candidates": []}
+'
+candidate_observation=$("$root/bounty-trail" observe lab "Synthetic page behaved differently")
+candidate_observation=${candidate_observation%% *}
+candidate_question=$("$root/bounty-trail" ask lab "$candidate_observation" "Does the difference persist?")
+candidate_question=${candidate_question%% *}
+candidate_test=$("$root/bounty-trail" plan lab "$candidate_question" "Repeat the check" "Same response")
+candidate_test=${candidate_test%% *}
+"$root/bounty-trail" result lab "$candidate_test" unexpected "Different response" "notes/local.txt" >/dev/null
+"$root/bounty-trail" candidates lab | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+assert report["verified_findings"] is False
+assert len(report["candidates"]) == 1
+item = report["candidates"][0]
+assert item["observation"] == "Synthetic page behaved differently"
+assert item["question"] == "Does the difference persist?"
+assert item["test"] == "Repeat the check"
+assert item["expected"] == "Same response"
+assert item["note"] == "Different response"
+assert item["evidence"] == "notes/local.txt"
+'
 
 echo "Bounty Trail smoke tests passed"

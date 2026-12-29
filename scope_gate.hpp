@@ -31,6 +31,7 @@ struct ScopeDecision {
 };
 
 ScopeTarget parse_scope_target(const std::string& method, const std::string& url);
+bool valid_scope_date(const std::string& date);
 void validate_scope_rule(const ScopeRule& rule);
 ScopeDecision evaluate_scope(const std::vector<ScopeRule>& rules,
                              const ScopeTarget& target, const std::string& today);

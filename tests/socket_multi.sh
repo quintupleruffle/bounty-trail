@@ -47,6 +47,8 @@ question=${question%% *}
 assignment=$("$root/bounty-trail" dispatch multi worker_one 0)
 assignment=${assignment%% *}
 "$root/bounty-trail" scope-import multi "$root/examples/scope-policy.csv" >/dev/null
+review_until=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=7))')
+"$root/bounty-trail" scope-confirm multi 1 "synthetic brief" "$review_until" >/dev/null
 "$root/bounty-trail" broker-budget multi "$assignment" 2 2 >/dev/null
 "$root/bounty-trail" broker-packet multi "$assignment" >/dev/null
 if "$root/bounty-trail" broker-serve multi 0 >/dev/null 2>&1; then

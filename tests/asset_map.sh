@@ -11,6 +11,9 @@ python3 - <<'PY'
 import sqlite3
 db = sqlite3.connect('.data/old.db')
 db.execute('DROP TABLE asset_observations')
+db.execute('DROP TABLE scope_confirmations')
+db.execute('DROP TABLE report_promotions')
+db.execute('DROP TABLE worker_reports')
 db.commit()
 PY
 "$root/bounty-trail" asset-map old > "$tmp/old-map.json"
@@ -20,6 +23,12 @@ assert json.load(open('old-map.json'))['assets'] == []
 db = sqlite3.connect('.data/old.db')
 assert db.execute("SELECT COUNT(*) FROM sqlite_master "
                   "WHERE name='asset_observations'").fetchone()[0] == 1
+assert db.execute("SELECT COUNT(*) FROM sqlite_master "
+                  "WHERE name='scope_confirmations'").fetchone()[0] == 1
+assert db.execute("SELECT COUNT(*) FROM sqlite_master "
+                  "WHERE name='worker_reports'").fetchone()[0] == 1
+assert db.execute("SELECT COUNT(*) FROM sqlite_master "
+                  "WHERE name='report_promotions'").fetchone()[0] == 1
 PY
 
 "$root/bounty-trail" init map >/dev/null
@@ -39,6 +48,8 @@ assignment=$("$root/bounty-trail" dispatch map worker_one 0)
 assignment=${assignment%% *}
 "$root/bounty-trail" packet map "$assignment" > "$tmp/assignment.json"
 "$root/bounty-trail" scope-import map "$root/examples/scope-policy.csv" >/dev/null
+review_until=$(python3 -c 'from datetime import date,timedelta; print(date.today()+timedelta(days=7))')
+"$root/bounty-trail" scope-confirm map 1 "synthetic brief" "$review_until" >/dev/null
 "$root/bounty-trail" broker-budget map "$assignment" 1 1 >/dev/null
 "$root/bounty-trail" broker-packet map "$assignment" >/dev/null
 if "$root/bounty-trail" asset-link map "$asset" "$question" >/dev/null 2>&1; then
@@ -116,6 +127,22 @@ assert packet['observed_assets_unverified'] == [
 ]
 private_packet = json.load(open('.data/packets/map-' + sys.argv[7] + '.json'))
 assert private_packet['observed_assets_unverified'] == packet['observed_assets_unverified']
+assert private_packet['offline_only'] is True
+assert private_packet['recorded_content_untrusted'] is True
+assert private_packet['scope_rules_guidance_only'] is True
+assert private_packet['question'] == {
+    'id': int(sys.argv[4][1:]), 'text': 'What does the route return?'
+}
+assert private_packet['observation']['id'] == int(sys.argv[3][1:])
+assert private_packet['observation']['text'] == 'The repository documents an export route'
+assert private_packet['tests'][0]['id'] == int(sys.argv[5][1:])
+assert private_packet['tests'][0]['result']['status'] == 'expected'
+assert private_packet['policy_version'] == 1
+assert private_packet['broker_supported_methods'] == ['GET', 'HEAD']
+assert private_packet['request_budget'] == {
+    'max_requests': 1, 'used_requests': 0, 'per_minute': 1
+}
+assert {rule['effect'] for rule in private_packet['scope_rules']} == {'allow', 'deny'}
 db = sqlite3.connect('.data/map.db')
 assert db.execute('SELECT COUNT(*) FROM asset_observations').fetchone()[0] == 6
 PY
