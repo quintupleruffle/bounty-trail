@@ -78,10 +78,15 @@ int main(int argc, char* argv[]) {
             request = assignment + '\t' + worker + '\t' + version +
                       '\t' + method + '\t' + url + '\t' + token;
         }
+        const char* simulated = getenv("BOUNTY_TRAIL_REQUIRE_SIMULATED");
+        if (simulated && string(simulated) == "1") request = "SIMULATED\t" + request;
         const string response = send_one_broker_action(socket_path, request);
         cout << response;
-        return response.rfind(report ? "{\"saved\":true,"
-                                     : "{\"allowed\":true,", 0) == 0 ? 0 : 2;
+        const bool accepted = response.rfind(report ? "{\"saved\":true,"
+                                                : "{\"allowed\":true,", 0) == 0;
+        const bool transport_failed =
+            response.find("\"transport_status\":\"failed\"") != string::npos;
+        return accepted && !transport_failed ? 0 : 2;
     } catch (const exception& error) {
         cerr << "Worker request failed: " << error.what() << '\n';
         return 1;

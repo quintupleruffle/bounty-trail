@@ -1,0 +1,14 @@
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS build
+RUN apk add --no-cache g++
+WORKDIR /src
+COPY worker_client.cpp broker_socket.cpp broker_socket.hpp ./
+RUN g++ -std=c++17 -Wall -Wextra -pedantic -O2 -static \
+    worker_client.cpp broker_socket.cpp -o /bounty-trail-worker
+
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+RUN apk add --no-cache python3
+COPY --from=build /bounty-trail-worker /usr/local/bin/bounty-trail-worker
+COPY sandbox/agent_protocol.py /agent_protocol.py
+COPY sandbox/offline_worker.py /worker
+RUN chmod 755 /worker
+ENTRYPOINT ["/worker"]

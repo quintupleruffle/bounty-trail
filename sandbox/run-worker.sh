@@ -2,16 +2,18 @@
 set -eu
 
 if [ "$#" -ne 2 ]; then
-    echo "usage: run-worker.sh <image@sha256:digest> <packet.json>" >&2
+    echo "usage: run-worker.sh <image@sha256:digest|sha256:local-image-id> <packet.json>" >&2
     exit 1
 fi
 
 image=$1
 packet_input=$2
-image_name=${image%@sha256:*}
-digest=${image##*@sha256:}
-if [ "$image_name" = "$image" ] || [ -z "$image_name" ] ||
-   [ "${#digest}" -ne 64 ]; then
+case "$image" in
+    sha256:*) image_name=local; digest=${image#sha256:} ;;
+    *@sha256:*) image_name=${image%@sha256:*}; digest=${image##*@sha256:} ;;
+    *) echo "worker image needs a pinned sha256 digest or local image ID" >&2; exit 1 ;;
+esac
+if [ -z "$image_name" ] || [ "${#digest}" -ne 64 ]; then
     echo "worker image needs a pinned sha256 digest" >&2
     exit 1
 fi
@@ -31,7 +33,7 @@ case "$root" in
     *,* ) echo "worker path cannot contain a comma" >&2; exit 1 ;;
 esac
 if [ -L "$root/.data" ] || [ -L "$root/.data/packets" ] ||
-   [ -L "$root/.data/capabilities" ]; then
+   [ -L "$root/.data/capabilities" ] || [ -L "$root/.data/broker_socket" ]; then
     echo "worker data directories cannot be symlinks" >&2
     exit 1
 fi
@@ -63,7 +65,8 @@ if [ ! -r "$packet" ] || [ ! -r "$capability" ]; then
     exit 1
 fi
 
-socket="$root/.data/bounty-trail-broker.sock"
+socket_dir="$root/.data/broker_socket"
+socket="$socket_dir/bounty-trail-broker.sock"
 if [ ! -S "$socket" ] || [ -L "$socket" ]; then
     echo "local broker socket is missing" >&2
     exit 1
@@ -84,7 +87,7 @@ if [ "$worker_uid" -eq 0 ]; then
     echo "run the worker launcher as a non-root user" >&2
     exit 1
 fi
-for directory in "$root/.data" "$root/.data/packets" "$root/.data/capabilities"; do
+for directory in "$root/.data" "$root/.data/packets" "$root/.data/capabilities" "$socket_dir"; do
     if [ "$(file_mode "$directory")" != 700 ] ||
        [ "$(file_owner "$directory")" != "$worker_uid" ]; then
         echo "worker data directories must be owned by this user and mode 700" >&2
@@ -103,14 +106,23 @@ if ! command -v docker >/dev/null 2>&1; then
     exit 1
 fi
 
-exec docker run --rm --pull=never --network=none --read-only \
+container_name=${BOUNTY_TRAIL_CONTAINER_NAME:-bounty-trail-worker-$$}
+case "$container_name" in
+    bounty-trail-*) ;;
+    *) echo "invalid worker container name" >&2; exit 1 ;;
+esac
+case "$container_name" in
+    *[!A-Za-z0-9_.-]*) echo "invalid worker container name" >&2; exit 1 ;;
+esac
+
+exec docker run --rm -i --name="$container_name" --pull=never --network=none --read-only \
     --cap-drop=ALL --security-opt=no-new-privileges \
     --pids-limit=64 --memory=256m --cpus=1 --user="$worker_uid:$worker_gid" \
     --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m \
     --mount "type=bind,source=$packet,target=/work/packet.json,readonly" \
     --mount "type=bind,source=$capability,target=/run/bounty-trail/capability,readonly" \
-    --mount "type=bind,source=$socket,target=/run/bounty-trail/broker.sock" \
+    --mount "type=bind,source=$socket_dir,target=/run/bounty-trail-socket,readonly" \
     --workdir=/work --env HOME=/tmp \
-    --env BOUNTY_TRAIL_BROKER_SOCKET=/run/bounty-trail/broker.sock \
+    --env BOUNTY_TRAIL_BROKER_SOCKET=/run/bounty-trail-socket/bounty-trail-broker.sock \
     --env BOUNTY_TRAIL_CAPABILITY_FILE=/run/bounty-trail/capability \
     --entrypoint=/worker "$image" /work/packet.json

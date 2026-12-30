@@ -48,6 +48,7 @@ string canonical_url(const ScopeTarget& target) {
 struct BodyBuffer {
     string body;
     size_t limit;
+    bool truncated = false;
 };
 
 struct HeaderCounter {
@@ -77,7 +78,11 @@ size_t collect_body(char* data, size_t size, size_t count, void* context) {
     auto* buffer = static_cast<BodyBuffer*>(context);
     if (size != 0 && count > numeric_limits<size_t>::max() / size) return 0;
     const size_t length = size * count;
-    if (length > buffer->limit - buffer->body.size()) return 0;
+    if (length > buffer->limit - buffer->body.size()) {
+        buffer->body.append(data, buffer->limit - buffer->body.size());
+        buffer->truncated = true;
+        return 0;
+    }
     buffer->body.append(data, length);
     return length;
 }
@@ -158,11 +163,10 @@ string resolve_public_ipv4(const string& host) {
     return selected;
 }
 
-HttpResponse fetch_read_only_http(const ScopeTarget& target, size_t max_body_bytes) {
-    const string url = canonical_url(target);
-    if (max_body_bytes == 0 || max_body_bytes > 65536)
-        throw runtime_error("Invalid response size limit");
-    const string pinned_ip = resolve_public_ipv4(target.host);
+namespace {
+
+HttpResponse fetch_pinned_http(const ScopeTarget& target, const string& url,
+                               const string& pinned_ip, size_t max_body_bytes) {
     PinnedEndpoint endpoint{};
     endpoint.port = target.port;
     if (inet_pton(AF_INET, pinned_ip.c_str(), &endpoint.address) != 1)
@@ -197,9 +201,7 @@ HttpResponse fetch_read_only_http(const ScopeTarget& target, size_t max_body_byt
     set_option(handle.get(), CURLOPT_TIMEOUT_MS, 10000L);
     set_option(handle.get(), CURLOPT_PATH_AS_IS, 1L);
     set_option(handle.get(), CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
-    if (target.method == "GET")
-        set_option(handle.get(), CURLOPT_MAXFILESIZE_LARGE,
-                   static_cast<curl_off_t>(max_body_bytes));
+    set_option(handle.get(), CURLOPT_HTTP09_ALLOWED, 0L);
     set_option(handle.get(), CURLOPT_WRITEFUNCTION, collect_body);
     set_option(handle.get(), CURLOPT_WRITEDATA, &body);
     set_option(handle.get(), CURLOPT_HEADERFUNCTION, count_headers);
@@ -208,7 +210,7 @@ HttpResponse fetch_read_only_http(const ScopeTarget& target, size_t max_body_byt
     else set_option(handle.get(), CURLOPT_HTTPGET, 1L);
 
     const CURLcode result = curl_easy_perform(handle.get());
-    if (result != CURLE_OK)
+    if (result != CURLE_OK && !(result == CURLE_WRITE_ERROR && body.truncated))
         throw runtime_error(string("HTTP request failed: ") + curl_easy_strerror(result));
 
     char* peer = nullptr;
@@ -219,6 +221,18 @@ HttpResponse fetch_read_only_http(const ScopeTarget& target, size_t max_body_byt
         curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
         curl_easy_getinfo(handle.get(), CURLINFO_CONTENT_TYPE, &content_type) != CURLE_OK)
         throw runtime_error("HTTP response could not be verified");
+    if (status < 100 || status > 999)
+        throw runtime_error("HTTP response has no valid status");
     return {status, pinned_ip, content_type == nullptr ? "" : content_type,
-            std::move(body.body)};
+            std::move(body.body), body.truncated};
+}
+
+}  // namespace
+
+HttpResponse fetch_read_only_http(const ScopeTarget& target, size_t max_body_bytes) {
+    const string url = canonical_url(target);
+    if (max_body_bytes == 0 || max_body_bytes > 65536)
+        throw runtime_error("Invalid response size limit");
+    return fetch_pinned_http(target, url, resolve_public_ipv4(target.host),
+                             max_body_bytes);
 }

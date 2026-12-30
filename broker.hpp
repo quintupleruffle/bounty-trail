@@ -55,4 +55,6 @@ BrokerResult run_broker_action(const BrokerAction& action,
                                const AuditWriter& audit,
                                const CheckedTransport& transport);
 
+std::string base64_encode(const std::string& input);
+
 #endif

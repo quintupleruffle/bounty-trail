@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /tmp/bt.XXXXXX)
 server_pid=
 cleanup() {
     if [ -n "$server_pid" ]; then
@@ -65,14 +65,14 @@ server_pid=$!
 python3 - <<'PY'
 import os, time
 for _ in range(100):
-    if os.path.exists('.data/bounty-trail-broker.sock'):
+    if os.path.exists('.data/broker_socket/bounty-trail-broker.sock'):
         break
     time.sleep(0.05)
 else:
     raise AssertionError('broker socket did not appear')
 PY
 
-export BOUNTY_TRAIL_BROKER_SOCKET=.data/bounty-trail-broker.sock
+export BOUNTY_TRAIL_BROKER_SOCKET=.data/broker_socket/bounty-trail-broker.sock
 export BOUNTY_TRAIL_CAPABILITY_FILE=".data/capabilities/multi-${assignment}.token"
 "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
     https://demo.example.test/api/first >"$tmp/first.json"
@@ -85,7 +85,7 @@ fi
     https://demo.example.test/api/second >"$tmp/second.json"
 wait "$server_pid"
 server_pid=
-test ! -e .data/bounty-trail-broker.sock
+test ! -e .data/broker_socket/bounty-trail-broker.sock
 
 python3 - "$tmp/first.json" "$tmp/denied.json" "$tmp/second.json" "$assignment" <<'PY'
 import json, sqlite3, sys

@@ -11,6 +11,7 @@ struct HttpResponse {
     std::string peer_ip;
     std::string content_type;
     std::string body;
+    bool truncated;
 };
 
 bool public_ipv4_address(const std::string& address);

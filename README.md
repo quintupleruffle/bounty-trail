@@ -70,7 +70,7 @@ review_until=$(python3 -c 'from datetime import date,timedelta; print(date.today
 
 `scope-rules` shows the policy I imported. `scope-check` prints a JSON decision and never sends the request. `scope-batch` reads up to 1,000 method and URL pairs from a CSV and shows all their decisions in one JSON response. It leaves query strings out of that output. Malformed URLs get denied JSON too. A matched rule includes its source and review dates in the single check, and the policy version goes up with each successful import. A failed import leaves the previous version in place. A matching deny rule takes priority. A missing or expired policy or an unknown target gets denied. I still have to review the actual program brief myself before importing a real policy, since the CSV is only as accurate as what I put in it.
 
-`scope-confirm` records that I reviewed a specific imported policy version against the brief reference I entered. I have to set its expiry within seven days and no later than any rule expiry. The simulated broker requires a current confirmation before I can set a budget or write a worker packet, and it checks the confirmation again for every action. Reimporting the rules creates a new version that I have to review again. This is a record of my review, not a check that the brief itself is accurate or still current online.
+`scope-confirm` records that I reviewed a specific imported policy version against the brief reference I entered. I have to set its expiry within seven days and no later than any rule expiry. The broker requires a current confirmation before I can set a budget or write a worker packet, and it checks the confirmation again for every action. Reimporting the rules creates a new version that I have to review again. This is a record of my review, not a check that the brief itself is accurate or still current online.
 
 `scope-status` shows the current policy version, how many rules I imported, and whether my review is still current. I can run `scope-confirm` again after reviewing the same version to update its reference or expiry.
 
@@ -100,7 +100,7 @@ Importing the same CSV twice won't duplicate those route observations. Imported 
 
 ## Local data and limits
 
-Project records live in `.data/<name>.db`, which Git ignores. The tool sets `.data` to owner-only access and the database to owner read/write when it opens it. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. The offline checker still isn't a live network gate. I need to put it in front of every request and redirect, with network controls behind it, before using agents for live testing.
+Project records live in `.data/<name>.db`, which Git ignores. The tool sets `.data` to owner-only access and the database to owner read/write when it opens it. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. `broker-serve-live` checks requests it receives against the current policy, but a host-side agent could still make requests outside the broker. I need to isolate the worker before using agents for live testing.
 
 The database can hold sensitive research notes. Handoff, candidates, and JSON export print those notes to standard output, so their output needs the same care as the database. The public repository contains code and synthetic examples only.
 
@@ -108,22 +108,87 @@ The database can hold sensitive research notes. Handoff, candidates, and JSON ex
 
 I started connecting the scope rules to an action broker. `broker-simulate` checks that an assignment is active, the worker owns it, the policy version matches, and a GET or HEAD request fits the scope rules. It writes the decision to an audit table before calling a fake transport. The URL query stays out of that audit record. This is still a simulation: it sends no request and does not launch an agent.
 
-I set a one-time request limit for an active assignment with `broker-budget <program> <A-id> <max-requests> <per-minute>`. The per-minute check looks at the last 60 seconds of simulated requests. The simulation reads the current assignment, policy, and remaining budget together under a SQLite write lock. Denied actions are logged but do not use the budget. If the policy changes or either limit runs out, the action is denied. An assignment cannot reset its budget with the same command.
+I set a one-time request limit for an active assignment with `broker-budget <program> <A-id> <max-requests> <per-minute>`. The per-minute check looks at the last 60 seconds of authorized attempts. The broker reads the current assignment, policy, and remaining budget together under a SQLite write lock. Denied actions are logged but do not use the budget. If the policy changes or either limit runs out, the action is denied. An assignment cannot reset its budget with the same command.
 
-`broker-audit <program> <A-id>` prints the decisions as JSON, without URL query strings. Releasing an assignment blocks its next proposed action because the broker checks the assignment again each time.
+`broker-audit <program> <A-id>` prints decisions and transport outcomes as JSON, without URL query strings or response bodies. Releasing an assignment blocks its next proposed action because the broker checks the assignment again each time.
 
 `broker-status <program> <A-id>` shows the assignment state, request counts, rate limit, policy version, worker report count, and whether its capability was revoked. Its `worker_setup_ready` value also checks the current review, rules, budget, and private packet and token files, with reasons when something is missing. It does not print the token. This is a setup snapshot, not proof that a container is isolated or permission for a particular URL.
 
-`broker-revoke <program> <A-id> <reason>` disables that assignment's socket capability for future actions. The reason goes into the local work history. This is a stop for new broker actions; there is no running network request to interrupt in the current simulation.
+`broker-revoke <program> <A-id> <reason>` disables that assignment's socket capability for future actions. The reason goes into the local work history. It does not interrupt a request that is already running.
 
-I also started a one-action local socket server with `broker-serve-once <program>`. After setting a budget, `broker-packet <program> <A-id>` writes the task, question, source observation, earlier tests, reviewed scope rules, supported methods, and request limits under `.data/packets`. It puts a separate random capability under `.data/capabilities`; the task packet does not contain the token. The packet marks recorded content as untrusted. Its scope and budget values are a snapshot, since the broker checks the current values again for every action. `bounty-trail-worker` reads the private capability file, sends the proposed GET or HEAD action over the Unix socket, and prints the broker's JSON decision without printing the token. The broker checks the token against the current assignment. Malformed socket requests are logged without saving their raw content. The socket is restricted to my local user and removed when that one action finishes. A token only proves the request came from someone holding that private file; the actual worker process and container are not verified yet. There is no real HTTP transport behind it.
+I also started a one-action local socket server with `broker-serve-once <program>`. After setting a budget, `broker-packet <program> <A-id>` writes the task, question, source observation, earlier tests, reviewed scope rules, supported methods, and request limits under `.data/packets`. It puts a separate random capability under `.data/capabilities`; the task packet does not contain the token. The packet marks recorded content as untrusted. Its scope and budget values are a snapshot, since the broker checks the current values again for every action. `bounty-trail-worker` reads the private capability file, sends the proposed GET or HEAD action over the Unix socket, and prints the broker's JSON decision without printing the token. The broker checks the token against the current assignment. Malformed socket requests are logged without saving their raw content. The socket is restricted to my local user and removed when that one action finishes. A token only proves the request came from someone holding that private file; the actual worker process and container are not verified yet.
 
 `broker-serve <program> <max-actions> [idle-seconds]` keeps that socket open for several proposals, up to 100. It checks the assignment, capability, policy, and budget again for each one. Denied proposals count toward the server's action limit but do not spend the request budget. The server closes after the limit or an idle period; that period is 60 seconds by default and can be set as high as 300. This is still a local simulation with no HTTP requests.
 
-I started a separate read-only HTTP transport in `http_transport.cpp`. It accepts GET and HEAD, resolves and pins a public IPv4 address, checks the socket destination before connecting, refuses redirects and proxies, checks TLS, and caps response size and time. It doesn't support IPv6, cookies, or login flows yet. It is not connected to `broker-serve` either. I want to test its behavior with a controlled server and check the container boundary before letting a worker use it.
+I started a separate read-only HTTP transport in `http_transport.cpp`. It accepts GET and HEAD, resolves and pins a public IPv4 address, checks the socket destination before connecting, refuses redirects and proxies, checks TLS, and caps response size and time. A larger response keeps a bounded preview and marks it as truncated. It doesn't support IPv6, cookies, or login flows yet.
+
+`broker-serve-live <program> <max-actions> [idle-seconds]` is the separate live path. It uses the same assignment, scope, capability, and budget checks, then makes a real request if they all pass. The worker gets the status and up to 4 KB of the response as base64; the database records the outcome without storing the body. A failed transport still uses one budget slot because I cannot always tell whether the request reached the server. I tested GET, HEAD, redirects, response limits, and proxy settings with a local HTTP fixture, and tested that live mode rejects a private address before HTTP. I have not sent a bounty request. The Docker probe below validates its mounts and a synthetic socket exchange.
 
 A worker can also send a short note with `bounty-trail-worker report <A-id> <worker> <policy-version> <note>`. The broker checks the assignment, worker, policy version, and private capability before storing it. I can read those notes with `broker-reports <program> <A-id>`. Reports are capped at 50 per assignment, use no request budget, and do not become findings or test results on their own. The notes may contain sensitive research, so I treat the output like the local database.
 
 After I review a worker note, `report-promote <program> <P-id> <reviewed-observation>` adds my own wording as a new observation and keeps the link to the original report. It carries over the source observation's asset links so I can ask a new question and hand it to another worker. The raw worker note stays in the report list; promotion does not claim that it is a vulnerability.
 
-The worker launcher in `sandbox/run-worker.sh` is also a starting point. It requires a pinned Docker image, a task packet, its matching capability file, and a local broker socket. It checks that the data directories and those three files are owned by my local user and have private permissions. Its Docker command uses no network interface, a read-only root filesystem, limited resources, and only those three mounts. It also uses `--pull=never`, so the launcher cannot download an image. It uses my non-root user ID so the worker can read the owner-only packet and token and connect to the owner-only socket. The worker image is not built yet, and I haven't validated a real container run. The synthetic launcher test only checks the command it would run.
+The worker launcher in `sandbox/run-worker.sh` is also a starting point. It requires a pinned Docker image or local image ID, a task packet, its matching capability file, and a local broker socket. It checks that the data directories and those files are owned by my local user and have private permissions. Its Docker command uses no network interface, a read-only root filesystem, limited resources, and three mounts: the packet, the capability, and a dedicated directory containing the socket. That directory mount keeps the database and other programs' files out of the container. It also uses `--pull=never`, so the launcher cannot download an image while running. It uses my non-root user ID so the worker can read the private files and connect to the socket.
+
+I tested those mounts with `make test-docker` on Docker Desktop. The probe image checks that its files cannot be changed, that it has no network route, and that it can exchange a synthetic message over the socket. Building that probe image may fetch Alpine's `socat` package once; running it does not pull an image or mount Downloads. The probe is not an agent. I also have a typed worker image for the synthetic controller test below; I have not run a live bounty target from a container.
+
+## Codex bridge (local testing)
+
+I added a small MCP bridge so Codex can read one assignment, check its status, propose a GET or HEAD request, and leave a note. The bridge calls the same worker client as the socket tests. It reads the private capability file locally; the token is never put in the assignment packet or a tool result. The broker still makes the final scope and budget decision. Its proposals carry a simulated-only marker, which the live broker rejects before transport or request-budget use. The packet's `offline_only` field stays true. Connecting a host-side Codex chat to these tools does not stop that chat from using its other network, browser, or app tools.
+
+I can install the bridge dependency and run its synthetic tests with:
+
+~~~sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements-mcp.txt
+make test-mcp
+~~~
+
+After I have an assignment, a confirmed policy, a budget, and a packet, I can start the simulated broker with `./bounty-trail broker-serve <program> 20 300`. The assignment ID comes from `dispatch`, and `broker-status` tells me whether the setup is ready. A Codex MCP entry for that one assignment looks like this, with my actual checkout path, program, and assignment ID filled in:
+
+~~~toml
+[mcp_servers.bounty_trail]
+command = "/absolute/path/to/bounty-trail/.venv/bin/python"
+args = ["/absolute/path/to/bounty-trail/sandbox/codex_bridge.py", "program", "A1"]
+cwd = "/absolute/path/to/bounty-trail"
+~~~
+
+The ChatGPT desktop app can add the same STDIO command in Settings → MCP servers and then restart. I can use `/mcp` to check that it connected. The server is tied to the assignment in its arguments, so I would update those arguments for a different assignment. I still need an agent runtime that cannot reach targets except through the broker before I use this for live bounty work. I also need to test that boundary with the actual runtime, not just the synthetic broker tests.
+
+## Synthetic controller and offline worker
+
+I added `sandbox/agent_controller.py` and `sandbox/Dockerfile.worker` to exercise a smaller runtime boundary. The controller runs on my host and gives a model adapter only the task and earlier structured results. The adapter returns one typed action: a GET/HEAD proposal, a printable note, or stop. It cannot choose a program, assignment, worker identity, policy version, executable, file path, environment, browser, or shell tool. The controller validates the action, sends it over standard input to the Docker worker, and stops on a denial, error, or step limit. It removes its named container when the loop ends.
+
+The offline worker validates the action again and calls my existing C++ worker client. Its identity comes from the mounted packet. The client reads the capability locally and requires the simulated broker. The live broker rejects that simulated-only marker before executing transport or using a request slot. I have kept `offline_only: true`; this runtime cannot be used for live requests by changing a label.
+
+My tests supply a scripted model adapter. They run the real worker image and C++ broker, but make no model API calls or target HTTP requests. This is a tested integration boundary, not a demonstrated autonomous researcher. A remote model would be called by a trusted host adapter with a fixed model endpoint, no hosted tools, and explicit time and cost limits. Its API credentials would stay on the host, outside the packet and container. I have not connected that adapter yet. Adapter code itself is trusted host code; task content cannot install or select it.
+
+I can run the protocol/controller checks and Docker integration with:
+
+~~~sh
+make test-agent
+make test-agent-docker
+~~~
+
+Building the worker image may download Alpine compiler and Python packages. Its base image is pinned; the launcher runs the resulting local image ID with `--pull=never`. The Docker build context contains only the named source files and sandbox files, without `.data` or unrelated local files. Running the image uses the same three read-only mounts and network/resource restrictions as the probe. Standard input stays open for typed actions. Python handles JSON and the controller; the existing C++ code still checks and executes broker proposals.
+
+The Docker tests cover an allowed simulated request, a denied route, forced malicious tool output, a raw identity override, revocation, an expired review, a changed policy, and an offline/live mismatch. Separate fixed probes attempt direct TCP access and writes to the packet, capability, and image files. They also check the mount list and that host paths, the database, and the Docker socket are absent. These tests demonstrate the tested boundary; they do not establish resistance to every container escape or assess a real model's prompt-injection behavior.
+
+The end-to-end fixture dispatches a question, runs the worker, saves a note, and checks the broker audit. The test harness then uses the reviewer-only CLI to promote the note with reviewed wording, record an expected result about the **simulation**, finish the original assignment, and dispatch a linked follow-up question. The worker has no promotion, result, or finish tool. Passing this fixture says nothing about whether a real target has a vulnerability.
+
+## Acceptance checklist
+
+I use these checks instead of an overall completion percentage:
+
+- [x] Keep linked research records, an account-estimate backlog, and transactional assignment reservations.
+- [x] Check current scope, review, capability, assignment, budgets, and audit writes before broker transport.
+- [x] Run the socket, local HTTP, MCP, and Docker probe checks where local operations are available; report skips separately.
+- [x] Run a typed offline Docker worker through the real broker using a scripted model, including the boundary checks listed above.
+- [x] Demonstrate the synthetic trail through reviewed results and a linked follow-up assignment.
+- [ ] Connect and test a real model adapter with fixed access, structured output, time/cost limits, and an agreed policy for sending research context to it.
+- [ ] Add durable run supervision, cancellation, failure recovery, and reviewed follow-up scheduling around real model runs.
+- [ ] Define a separate live-worker capability and packet contract, then test it with injected response content and revocation. Keep offline packets rejected by live transport.
+- [ ] Review an actual program's exact routes, exclusions, account requirements, identification headers, permitted test categories, and stop conditions before preparing its policy.
+- [ ] Complete a small live pilot with a reviewed policy and bounded requests, and manually verify any lead before writing a report.
+
+Authenticated sessions, request bodies, browser actions, and non-HTTP capabilities each need their own policy and enforcement work before I add them.

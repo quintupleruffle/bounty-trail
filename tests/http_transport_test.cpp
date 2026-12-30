@@ -55,6 +55,7 @@ int main() {
     assert(collect_body(first, 1, 4, &body) == 4);
     assert(body.body == "abcd");
     assert(collect_body(extra, 1, 1, &body) == 0);
+    assert(body.truncated && body.body == "abcd");
     HeaderCounter headers;
     char header_byte[] = "h";
     assert(count_headers(header_byte, 1, 1, &headers) == 1);

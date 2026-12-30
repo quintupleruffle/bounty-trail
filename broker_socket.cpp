@@ -81,12 +81,13 @@ void write_all(int fd, const string& response) {
     }
 }
 
-void set_socket_limits(int fd) {
-    const timeval timeout{5, 0};
+void set_socket_limits(int fd, int receive_seconds, int send_seconds) {
+    const timeval receive_timeout{receive_seconds, 0};
+    const timeval send_timeout{send_seconds, 0};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
-                   &timeout, sizeof(timeout)) != 0 ||
+                   &receive_timeout, sizeof(receive_timeout)) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
-                   &timeout, sizeof(timeout)) != 0)
+                   &send_timeout, sizeof(send_timeout)) != 0)
         throw runtime_error("Could not set broker socket timeouts");
 #ifdef SO_NOSIGPIPE
     const int no_sigpipe = 1;
@@ -132,7 +133,7 @@ void serve_broker_actions(const string& socket_path, int max_actions,
         if (poll_result <= 0 || !(ready.revents & POLLIN))
             throw runtime_error("No broker action arrived");
         Fd client(accept(listener.get(), nullptr, nullptr));
-        set_socket_limits(client.get());
+        set_socket_limits(client.get(), 5, 15);
         string response;
         try {
             response = handle(read_action(client.get()));
@@ -158,13 +159,13 @@ string send_one_broker_action(const string& socket_path,
         throw runtime_error("Invalid broker client request");
     memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
     Fd client(socket(AF_UNIX, SOCK_STREAM, 0));
-    set_socket_limits(client.get());
+    set_socket_limits(client.get(), 15, 5);
     if (connect(client.get(), reinterpret_cast<sockaddr*>(&address),
                 sizeof(address)) != 0)
         throw runtime_error(strerror(errno));
     write_all(client.get(), request + '\n');
     string response;
-    const auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+    const auto deadline = chrono::steady_clock::now() + chrono::seconds(15);
     while (response.size() < 8192) {
         if (chrono::steady_clock::now() >= deadline)
             throw runtime_error("Broker response timed out");

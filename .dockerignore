@@ -1,0 +1,10 @@
+*
+!sandbox/
+!sandbox/Dockerfile.probe
+!sandbox/probe-worker.sh
+!sandbox/Dockerfile.worker
+!sandbox/offline_worker.py
+!sandbox/agent_protocol.py
+!worker_client.cpp
+!broker_socket.cpp
+!broker_socket.hpp

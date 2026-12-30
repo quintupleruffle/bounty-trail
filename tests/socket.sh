@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /tmp/bt.XXXXXX)
 server_pid=
 cleanup() {
     if [ -n "$server_pid" ]; then
@@ -97,7 +97,7 @@ send_action() {
     server_pid=$!
     python3 - "$request" "$output" <<'PY'
 import json, os, socket, stat, sys, time
-path = '.data/bounty-trail-broker.sock'
+path = '.data/broker_socket/bounty-trail-broker.sock'
 for _ in range(100):
     if os.path.exists(path):
         break
@@ -121,7 +121,7 @@ open(sys.argv[2], 'w').write(response)
 PY
     wait "$server_pid"
     server_pid=
-    test ! -e .data/bounty-trail-broker.sock
+    test ! -e .data/broker_socket/bounty-trail-broker.sock
 }
 
 send_worker() {
@@ -132,19 +132,19 @@ send_worker() {
     python3 - <<'PY'
 import os, time
 for _ in range(100):
-    if os.path.exists('.data/bounty-trail-broker.sock'):
+    if os.path.exists('.data/broker_socket/bounty-trail-broker.sock'):
         break
     time.sleep(0.05)
 else:
     raise AssertionError('broker socket did not appear')
 PY
-    BOUNTY_TRAIL_BROKER_SOCKET=.data/bounty-trail-broker.sock \
+    BOUNTY_TRAIL_BROKER_SOCKET=.data/broker_socket/bounty-trail-broker.sock \
     BOUNTY_TRAIL_CAPABILITY_FILE=".data/capabilities/socket-${assignment}.token" \
         "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
         https://demo.example.test/api/second > "$output"
     wait "$server_pid"
     server_pid=
-    test ! -e .data/bounty-trail-broker.sock
+    test ! -e .data/broker_socket/bounty-trail-broker.sock
 }
 
 send_worker_report() {
@@ -155,13 +155,13 @@ send_worker_report() {
     python3 - <<'PY'
 import os, time
 for _ in range(100):
-    if os.path.exists('.data/bounty-trail-broker.sock'):
+    if os.path.exists('.data/broker_socket/bounty-trail-broker.sock'):
         break
     time.sleep(0.05)
 else:
     raise AssertionError('broker socket did not appear')
 PY
-    BOUNTY_TRAIL_BROKER_SOCKET=.data/bounty-trail-broker.sock \
+    BOUNTY_TRAIL_BROKER_SOCKET=.data/broker_socket/bounty-trail-broker.sock \
     BOUNTY_TRAIL_CAPABILITY_FILE=".data/capabilities/socket-${assignment}.token" \
         "$root/bounty-trail-worker" report "$assignment" worker_one 1 \
         "A second synthetic note" > "$output"
@@ -175,7 +175,7 @@ if "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
     exit 1
 fi
 printf '%0100d\n' 0 > .data/capabilities/too-big.token
-if BOUNTY_TRAIL_BROKER_SOCKET=.data/bounty-trail-broker.sock \
+if BOUNTY_TRAIL_BROKER_SOCKET=.data/broker_socket/bounty-trail-broker.sock \
     BOUNTY_TRAIL_CAPABILITY_FILE=.data/capabilities/too-big.token \
     "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
     https://demo.example.test/api/list >/dev/null 2>&1; then

@@ -8,6 +8,11 @@
 using namespace std;
 
 int main() {
+    assert(base64_encode("").empty());
+    assert(base64_encode("f") == "Zg==");
+    assert(base64_encode("fo") == "Zm8=");
+    assert(base64_encode("foo") == "Zm9v");
+    assert(base64_encode(string("\0\xff", 2)) == "AP8=");
     const vector<ScopeRule> rules = {
         {1, "allow", "https://demo.example.test", "/api", "GET|HEAD",
          "synthetic brief", "2026-12-12", "2099-12-31"},

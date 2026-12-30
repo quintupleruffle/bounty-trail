@@ -20,8 +20,24 @@ test: bounty-trail bounty-trail-worker
 	sh tests/broker_status.sh
 	sh tests/scope_batch.sh
 	sh tests/http_transport.sh
+	sh tests/http_local.sh
+	sh tests/broker_live.sh
+
+test-mcp: bounty-trail bounty-trail-worker
+	.venv/bin/python tests/codex_bridge_test.py
+
+test-docker:
+	docker build --pull=false -f sandbox/Dockerfile.probe -t bounty-trail-probe:local .
+	python3 tests/docker_probe_test.py
+
+test-agent:
+	python3 tests/agent_test.py
+
+test-agent-docker: bounty-trail bounty-trail-worker
+	docker build --pull=false -f sandbox/Dockerfile.worker -t bounty-trail-worker:local .
+	python3 tests/agent_docker_test.py
 
 clean:
 	rm -f bounty-trail bounty-trail-worker
 
-.PHONY: all test clean
+.PHONY: all test test-mcp test-docker test-agent test-agent-docker clean

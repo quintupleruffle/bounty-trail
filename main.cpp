@@ -1,6 +1,7 @@
 #include <sqlite3.h>
 #include "broker.hpp"
 #include "broker_socket.hpp"
+#include "http_transport.hpp"
 #include "scope_gate.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -168,6 +170,11 @@ public:
             "method TEXT NOT NULL, target_without_query TEXT NOT NULL, "
             "allowed INTEGER NOT NULL CHECK(allowed IN (0,1)), "
             "reason TEXT NOT NULL, rule_id INTEGER NOT NULL, "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS broker_transport_outcomes ("
+            "audit_id INTEGER PRIMARY KEY REFERENCES broker_audit(id), "
+            "state TEXT NOT NULL CHECK(state IN ('simulated','completed','failed')), "
+            "http_status INTEGER, error TEXT NOT NULL DEFAULT '', "
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
             "CREATE TABLE IF NOT EXISTS broker_limits ("
             "assignment_id INTEGER PRIMARY KEY REFERENCES assignments(id), "
@@ -1362,7 +1369,7 @@ void set_broker_budget(Database& db, int assignment_id, int max_requests,
     done(db, capability.get());
     transaction.commit();
     cout << "A" << assignment_id << " budget set to " << max_requests
-         << " simulated requests, " << max_per_minute << " per minute under policy "
+         << " broker requests, " << max_per_minute << " per minute under policy "
          << version << '\n';
 }
 
@@ -1570,11 +1577,11 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
     cout << "Saved private packet " << packet_path << '\n';
 }
 
-bool simulate_broker_action(Database& db, int assignment_id,
-                            const string& worker, int policy_version,
-                            const string& method, const string& url,
-                            const string& capability, bool require_capability,
-                            ostream& output) {
+bool execute_broker_action(Database& db, int assignment_id,
+                           const string& worker, int policy_version,
+                           const string& method, const string& url,
+                           const string& capability, bool require_capability,
+                           bool live, ostream& output) {
     Transaction transaction(db);
     BrokerContext context{assignment_id, "", false, !require_capability,
                           scope_policy_version(db), false, false, 0, 0,
@@ -1644,6 +1651,9 @@ bool simulate_broker_action(Database& db, int assignment_id,
     }
     const BrokerAction action{assignment_id, worker, policy_version, method, url};
     int fake_calls = 0;
+    int audit_id = 0;
+    optional<HttpResponse> http_response;
+    string transport_error;
     const BrokerResult result = run_broker_action(action, context,
         [&](const BrokerAudit& record) {
             if (record.allowed) {
@@ -1677,16 +1687,60 @@ bool simulate_broker_action(Database& db, int assignment_id,
             bind_text(insert.get(), 7, record.reason);
             sqlite3_bind_int(insert.get(), 8, record.rule_id);
             done(db, insert.get());
+            audit_id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
             transaction.commit();
         },
-        [&](const ScopeTarget&) { ++fake_calls; });
+        [&](const ScopeTarget& target) {
+            if (!live) { ++fake_calls; return; }
+            try { http_response = fetch_read_only_http(target, 4096); }
+            catch (const exception& error) { transport_error = error.what(); }
+        });
+    if (result.allowed) {
+        Transaction outcome_transaction(db);
+        Statement insert(db.raw(),
+            "INSERT INTO broker_transport_outcomes(audit_id,state,http_status,error) "
+            "VALUES(?,?,?,?)");
+        sqlite3_bind_int(insert.get(), 1, audit_id);
+        bind_text(insert.get(), 2, !live ? "simulated" :
+                  (http_response ? "completed" : "failed"));
+        if (http_response) sqlite3_bind_int(insert.get(), 3,
+                                            static_cast<int>(http_response->status));
+        else sqlite3_bind_null(insert.get(), 3);
+        bind_text(insert.get(), 4, live && !http_response
+                  ? transport_error.substr(0, 200) : "");
+        done(db, insert.get());
+        outcome_transaction.commit();
+    }
     output << "{\"allowed\":" << (result.allowed ? "true" : "false")
            << ",\"reason\":" << json_escape(result.reason)
            << ",\"policy_version\":" << context.policy_version
            << ",\"rule_id\":" << result.rule_id
-           << ",\"fake_transport_called\":" << (fake_calls ? "true" : "false")
-           << ",\"network_request_sent\":false}\n";
-    return result.allowed;
+           << ",\"fake_transport_called\":" << (fake_calls ? "true" : "false");
+    if (!live) {
+        output << ",\"network_request_sent\":false}\n";
+        return result.allowed;
+    }
+    output << ",\"transport_status\":"
+           << json_escape(!result.allowed ? "not_run" :
+                          (http_response ? "completed" : "failed"));
+    if (http_response) {
+        output << ",\"http_status\":" << http_response->status
+               << ",\"peer_ip\":" << json_escape(http_response->peer_ip)
+               << ",\"content_type\":"
+               << json_escape(http_response->content_type.substr(0, 128))
+               << ",\"body_base64\":" << json_escape(base64_encode(http_response->body))
+               << ",\"body_bytes\":" << http_response->body.size()
+               << ",\"truncated\":" << (http_response->truncated ? "true" : "false")
+               << ",\"network_request_sent\":true}\n";
+    } else if (result.allowed) {
+        output << ",\"transport_error\":"
+               << json_escape(transport_error.empty() ? "HTTP transport failed" :
+                              transport_error.substr(0, 200))
+               << ",\"network_request_sent\":null}\n";
+    } else {
+        output << ",\"network_request_sent\":false}\n";
+    }
+    return result.allowed && http_response.has_value();
 }
 
 struct SocketProposal {
@@ -1774,19 +1828,24 @@ string save_worker_report(Database& db, const string& line) {
            ",\"network_request_sent\":false}\n";
 }
 
-void serve_broker_simulation(Database& db, int max_actions, int idle_seconds) {
-    serve_broker_actions(".data/bounty-trail-broker.sock", max_actions,
+void serve_broker(Database& db, int max_actions, int idle_seconds, bool live) {
+    private_directory(".data/broker_socket");
+    serve_broker_actions(".data/broker_socket/bounty-trail-broker.sock", max_actions,
         idle_seconds,
         [&](const string& line) {
-            if (line.rfind("REPORT\t", 0) == 0)
-                return save_worker_report(db, line);
-            const SocketProposal proposal = parse_socket_action(line);
+            const bool simulated_only = line.rfind("SIMULATED\t", 0) == 0;
+            if (simulated_only && live)
+                throw runtime_error("Simulated worker cannot use live transport");
+            const string action = simulated_only ? line.substr(10) : line;
+            if (action.rfind("REPORT\t", 0) == 0)
+                return save_worker_report(db, action);
+            const SocketProposal proposal = parse_socket_action(action);
             ostringstream response;
-            simulate_broker_action(db, proposal.action.assignment_id,
-                                   proposal.action.worker,
-                                   proposal.action.policy_version,
-                                   proposal.action.method, proposal.action.url,
-                                   proposal.capability, true, response);
+            execute_broker_action(db, proposal.action.assignment_id,
+                                  proposal.action.worker,
+                                  proposal.action.policy_version,
+                                  proposal.action.method, proposal.action.url,
+                                  proposal.capability, true, live, response);
             return response.str();
         },
         [&]() {
@@ -1889,9 +1948,12 @@ void print_worker_reports(Database& db, int assignment_id) {
 
 void print_broker_audit(Database& db, int assignment_id) {
     Statement query(db.raw(),
-        "SELECT id,worker,policy_version,method,target_without_query,"
-        "allowed,reason,rule_id,created FROM broker_audit "
-        "WHERE assignment_id=? ORDER BY id");
+        "SELECT a.id,a.worker,a.policy_version,a.method,a.target_without_query,"
+        "a.allowed,a.reason,a.rule_id,a.created,"
+        "COALESCE(o.state,CASE WHEN a.allowed=0 THEN 'not_run' ELSE 'pending' END),"
+        "o.http_status,COALESCE(o.error,'') "
+        "FROM broker_audit a LEFT JOIN broker_transport_outcomes o ON o.audit_id=a.id "
+        "WHERE a.assignment_id=? ORDER BY a.id");
     sqlite3_bind_int(query.get(), 1, assignment_id);
     cout << '[';
     int step = SQLITE_OK;
@@ -1911,6 +1973,11 @@ void print_broker_audit(Database& db, int assignment_id) {
              << ",\"reason\":" << json_escape(column_text(query.get(), 6))
              << ",\"rule_id\":" << sqlite3_column_int(query.get(), 7)
              << ",\"created\":" << json_escape(column_text(query.get(), 8))
+             << ",\"transport_status\":" << json_escape(column_text(query.get(), 9))
+             << ",\"http_status\":";
+        if (sqlite3_column_type(query.get(), 10) == SQLITE_NULL) cout << "null";
+        else cout << sqlite3_column_int(query.get(), 10);
+        cout << ",\"transport_error\":" << json_escape(column_text(query.get(), 11))
              << '}';
     }
     if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
@@ -2229,7 +2296,7 @@ void print_json(const vector<Item>& items) {
 }
 
 void usage() {
-    cout << "Bounty Trail: local research records, no live requests\n"
+    cout << "Bounty Trail: local research records; explicit live broker available\n"
          << "  bounty-trail init <program>\n"
          << "  bounty-trail scope <program> <rule-or-policy-note>\n"
          << "  bounty-trail observe <program> <note> [source]\n"
@@ -2250,6 +2317,7 @@ void usage() {
          << "  bounty-trail broker-simulate <program> <A-id> <worker> <policy-version> <METHOD> <http(s)-url>\n"
          << "  bounty-trail broker-serve-once <program>\n"
          << "  bounty-trail broker-serve <program> <max-actions-1-100> [idle-seconds-1-300]\n"
+         << "  bounty-trail broker-serve-live <program> <max-actions-1-100> [idle-seconds-1-300]\n"
          << "  bounty-trail broker-audit <program> <A-id>\n"
          << "  bounty-trail broker-reports <program> <A-id>\n"
          << "  bounty-trail report-promote <program> <P-id> <reviewed-observation>\n"
@@ -2356,15 +2424,21 @@ int main(int argc, char* argv[]) {
             revoke_broker_capability(db, record_id(argv[3], 'A'), argv[4]);
         } else if (command == "broker-simulate" && argc == 8 &&
                    valid_name(argv[4])) {
-            return simulate_broker_action(db, record_id(argv[3], 'A'), argv[4],
+            return execute_broker_action(db, record_id(argv[3], 'A'), argv[4],
                 number_arg(argv[5], 0, INT_MAX, "policy version"),
-                argv[6], argv[7], "", false, cout) ? 0 : 2;
+                argv[6], argv[7], "", false, false, cout) ? 0 : 2;
         } else if (command == "broker-serve-once" && argc == 3) {
-            serve_broker_simulation(db, 1, 10);
+            serve_broker(db, 1, 10, false);
         } else if (command == "broker-serve" && (argc == 4 || argc == 5)) {
-            serve_broker_simulation(db,
+            serve_broker(db,
                 number_arg(argv[3], 1, 100, "maximum broker actions"),
-                argc == 5 ? number_arg(argv[4], 1, 300, "broker idle seconds") : 60);
+                argc == 5 ? number_arg(argv[4], 1, 300, "broker idle seconds") : 60,
+                false);
+        } else if (command == "broker-serve-live" && (argc == 4 || argc == 5)) {
+            serve_broker(db,
+                number_arg(argv[3], 1, 100, "maximum broker actions"),
+                argc == 5 ? number_arg(argv[4], 1, 300, "broker idle seconds") : 60,
+                true);
         } else if (command == "broker-audit" && argc == 4) {
             print_broker_audit(db, record_id(argv[3], 'A'));
         } else if (command == "broker-reports" && argc == 4) {

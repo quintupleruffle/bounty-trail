@@ -66,3 +66,23 @@ BrokerResult run_broker_action(const BrokerAction& action,
     }
     return result;
 }
+
+string base64_encode(const string& input) {
+    static const char digits[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    string output;
+    output.reserve(((input.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < input.size(); i += 3) {
+        const unsigned int first = static_cast<unsigned char>(input[i]);
+        const unsigned int second = i + 1 < input.size()
+            ? static_cast<unsigned char>(input[i + 1]) : 0;
+        const unsigned int third = i + 2 < input.size()
+            ? static_cast<unsigned char>(input[i + 2]) : 0;
+        const unsigned int bits = (first << 16) | (second << 8) | third;
+        output += digits[(bits >> 18) & 63];
+        output += digits[(bits >> 12) & 63];
+        output += i + 1 < input.size() ? digits[(bits >> 6) & 63] : '=';
+        output += i + 2 < input.size() ? digits[bits & 63] : '=';
+    }
+    return output;
+}
