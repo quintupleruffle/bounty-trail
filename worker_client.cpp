@@ -79,7 +79,14 @@ int main(int argc, char* argv[]) {
                       '\t' + method + '\t' + url + '\t' + token;
         }
         const char* simulated = getenv("BOUNTY_TRAIL_REQUIRE_SIMULATED");
-        if (simulated && string(simulated) == "1") request = "SIMULATED\t" + request;
+        const char* selected_mode = getenv("BOUNTY_TRAIL_EXECUTION_MODE");
+        const string mode = selected_mode ? selected_mode : "";
+        const bool require_simulated = simulated && string(simulated) == "1";
+        if ((!mode.empty() && mode != "simulated" && mode != "live") ||
+            (require_simulated && mode == "live"))
+            throw runtime_error("Invalid or conflicting worker execution mode");
+        if (mode == "live") request = "LIVE\t" + request;
+        else if (require_simulated || mode == "simulated") request = "SIMULATED\t" + request;
         const string response = send_one_broker_action(socket_path, request);
         cout << response;
         const bool accepted = response.rfind(report ? "{\"saved\":true,"

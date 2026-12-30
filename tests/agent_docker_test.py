@@ -66,13 +66,13 @@ class AgentDockerTest(unittest.TestCase):
             self.server.communicate(timeout=5)
             self.server = None
 
-    def start_server(self, live=False):
+    def start_server(self, live=False, idle_seconds=5):
         self.stop_server()
         socket = self.root / ".data" / "broker_socket" / "bounty-trail-broker.sock"
         socket.unlink(missing_ok=True)
         self.server = subprocess.Popen(
             [str(self.root / "bounty-trail"),
-             "broker-serve-live" if live else "broker-serve", "agent", "100", "5"],
+             "broker-serve-live" if live else "broker-serve", "agent", "100", str(idle_seconds)],
             cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_server)
         for _ in range(100):

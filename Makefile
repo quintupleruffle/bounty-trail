@@ -37,7 +37,28 @@ test-agent-docker: bounty-trail bounty-trail-worker
 	docker build --pull=false -f sandbox/Dockerfile.worker -t bounty-trail-worker:local .
 	python3 tests/agent_docker_test.py
 
+test-model:
+	python3 tests/codex_model_test.py
+
+test-model-cli:
+	python3 tests/codex_model_cli_test.py
+
+test-live-contract:
+	sh tests/live_contract.sh
+
+test-live-docker: test-agent-docker
+	sh tests/live_contract.sh LiveDockerTest
+
+test-supervisor:
+	python3 tests/supervisor_test.py
+
+test-supervisor-docker: bounty-trail bounty-trail-worker
+	python3 tests/supervisor_docker_test.py
+
+try-model: bounty-trail bounty-trail-worker
+	BOUNTY_TRAIL_TRY_MODEL=1 python3 tests/try_codex_model.py
+
 clean:
 	rm -f bounty-trail bounty-trail-worker
 
-.PHONY: all test test-mcp test-docker test-agent test-agent-docker clean
+.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model test-live-contract test-live-docker test-supervisor test-supervisor-docker clean

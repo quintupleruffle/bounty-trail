@@ -33,7 +33,8 @@ case "$root" in
     *,* ) echo "worker path cannot contain a comma" >&2; exit 1 ;;
 esac
 if [ -L "$root/.data" ] || [ -L "$root/.data/packets" ] ||
-   [ -L "$root/.data/capabilities" ] || [ -L "$root/.data/broker_socket" ]; then
+   [ -L "$root/.data/capabilities" ] || [ -L "$root/.data/live_packets" ] ||
+   [ -L "$root/.data/live_capabilities" ] || [ -L "$root/.data/broker_socket" ]; then
     echo "worker data directories cannot be symlinks" >&2
     exit 1
 fi
@@ -49,13 +50,20 @@ case "$packet_name" in
     * ) echo "worker packet must be JSON" >&2; exit 1 ;;
 esac
 packet="$packet_dir/$packet_name"
-if [ "$packet_dir" != "$root/.data/packets" ] ||
-   [ ! -f "$packet" ] || [ -L "$packet" ]; then
-    echo "packet must be a regular file in .data/packets" >&2
+if [ ! -f "$packet" ] || [ -L "$packet" ]; then
+    echo "packet must be a regular private file" >&2
     exit 1
 fi
-
-capability="$root/.data/capabilities/${packet_name%.json}.token"
+case "$packet_dir" in
+    "$root/.data/packets")
+        execution_mode=simulated
+        capability_dir="$root/.data/capabilities" ;;
+    "$root/.data/live_packets")
+        execution_mode=live
+        capability_dir="$root/.data/live_capabilities" ;;
+    *) echo "packet must be in .data/packets or .data/live_packets" >&2; exit 1 ;;
+esac
+capability="$capability_dir/${packet_name%.json}.token"
 if [ ! -f "$capability" ] || [ -L "$capability" ]; then
     echo "private worker capability is missing" >&2
     exit 1
@@ -87,7 +95,7 @@ if [ "$worker_uid" -eq 0 ]; then
     echo "run the worker launcher as a non-root user" >&2
     exit 1
 fi
-for directory in "$root/.data" "$root/.data/packets" "$root/.data/capabilities" "$socket_dir"; do
+for directory in "$root/.data" "$packet_dir" "$capability_dir" "$socket_dir"; do
     if [ "$(file_mode "$directory")" != 700 ] ||
        [ "$(file_owner "$directory")" != "$worker_uid" ]; then
         echo "worker data directories must be owned by this user and mode 700" >&2
@@ -125,4 +133,5 @@ exec docker run --rm -i --name="$container_name" --pull=never --network=none --r
     --workdir=/work --env HOME=/tmp \
     --env BOUNTY_TRAIL_BROKER_SOCKET=/run/bounty-trail-socket/bounty-trail-broker.sock \
     --env BOUNTY_TRAIL_CAPABILITY_FILE=/run/bounty-trail/capability \
+    --env BOUNTY_TRAIL_EXECUTION_MODE="$execution_mode" \
     --entrypoint=/worker "$image" /work/packet.json

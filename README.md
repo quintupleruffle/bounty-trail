@@ -100,7 +100,7 @@ Importing the same CSV twice won't duplicate those route observations. Imported 
 
 ## Local data and limits
 
-Project records live in `.data/<name>.db`, which Git ignores. The tool sets `.data` to owner-only access and the database to owner read/write when it opens it. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. `broker-serve-live` checks requests it receives against the current policy, but a host-side agent could still make requests outside the broker. I need to isolate the worker before using agents for live testing.
+Project records live in `.data/<name>.db`, which Git ignores. The tool sets `.data` to owner-only access and the database to owner read/write when it opens it. An older `.data/<name>.md` journal is left in place; running `init` for that name imports its notes into the new database. The older `scope` command only records a note; `scope-check` reads the structured policy instead. The dispatcher doesn't start an agent or send network requests. `broker-serve-live` checks requests it receives against the current policy, but a host-side agent with independent tools could still bypass it. My constrained worker and model adapter below narrow that tool surface; a reviewed program policy and live pilot are still outstanding.
 
 The database can hold sensitive research notes. Handoff, candidates, and JSON export print those notes to standard output, so their output needs the same care as the database. The public repository contains code and synthetic examples only.
 
@@ -114,7 +114,7 @@ I set a one-time request limit for an active assignment with `broker-budget <pro
 
 `broker-status <program> <A-id>` shows the assignment state, request counts, rate limit, policy version, worker report count, and whether its capability was revoked. Its `worker_setup_ready` value also checks the current review, rules, budget, and private packet and token files, with reasons when something is missing. It does not print the token. This is a setup snapshot, not proof that a container is isolated or permission for a particular URL.
 
-`broker-revoke <program> <A-id> <reason>` disables that assignment's socket capability for future actions. The reason goes into the local work history. It does not interrupt a request that is already running.
+`broker-revoke <program> <A-id> <reason>` disables both of that assignment's capability types for future actions. The reason goes into the local work history. It does not interrupt a request that is already running.
 
 I also started a one-action local socket server with `broker-serve-once <program>`. After setting a budget, `broker-packet <program> <A-id>` writes the task, question, source observation, earlier tests, reviewed scope rules, supported methods, and request limits under `.data/packets`. It puts a separate random capability under `.data/capabilities`; the task packet does not contain the token. The packet marks recorded content as untrusted. Its scope and budget values are a snapshot, since the broker checks the current values again for every action. `bounty-trail-worker` reads the private capability file, sends the proposed GET or HEAD action over the Unix socket, and prints the broker's JSON decision without printing the token. The broker checks the token against the current assignment. Malformed socket requests are logged without saving their raw content. The socket is restricted to my local user and removed when that one action finishes. A token only proves the request came from someone holding that private file; the actual worker process and container are not verified yet.
 
@@ -122,7 +122,7 @@ I also started a one-action local socket server with `broker-serve-once <program
 
 I started a separate read-only HTTP transport in `http_transport.cpp`. It accepts GET and HEAD, resolves and pins a public IPv4 address, checks the socket destination before connecting, refuses redirects and proxies, checks TLS, and caps response size and time. A larger response keeps a bounded preview and marks it as truncated. It doesn't support IPv6, cookies, or login flows yet.
 
-`broker-serve-live <program> <max-actions> [idle-seconds]` is the separate live path. It uses the same assignment, scope, capability, and budget checks, then makes a real request if they all pass. The worker gets the status and up to 4 KB of the response as base64; the database records the outcome without storing the body. A failed transport still uses one budget slot because I cannot always tell whether the request reached the server. I tested GET, HEAD, redirects, response limits, and proxy settings with a local HTTP fixture, and tested that live mode rejects a private address before HTTP. I have not sent a bounty request. The Docker probe below validates its mounts and a synthetic socket exchange.
+`broker-serve-live <program> <max-actions> [idle-seconds]` is the separate live path. In addition to the assignment, scope, review, and budget checks, it requires an explicitly issued live authorization and its separate token. Unmarked requests and simulated-only requests cannot invoke live transport. The worker gets the status and up to 4 KB of the response as base64; the database records the outcome without storing the body. A failed transport still uses one budget slot because I cannot always tell whether the request reached the server. I tested GET, HEAD, redirects, response limits, and proxy settings with a local HTTP fixture, and tested that live mode rejects a private address before HTTP. I have not sent a bounty request.
 
 A worker can also send a short note with `bounty-trail-worker report <A-id> <worker> <policy-version> <note>`. The broker checks the assignment, worker, policy version, and private capability before storing it. I can read those notes with `broker-reports <program> <A-id>`. Reports are capped at 50 per assignment, use no request budget, and do not become findings or test results on their own. The notes may contain sensitive research, so I treat the output like the local database.
 
@@ -153,15 +153,15 @@ args = ["/absolute/path/to/bounty-trail/sandbox/codex_bridge.py", "program", "A1
 cwd = "/absolute/path/to/bounty-trail"
 ~~~
 
-The ChatGPT desktop app can add the same STDIO command in Settings → MCP servers and then restart. I can use `/mcp` to check that it connected. The server is tied to the assignment in its arguments, so I would update those arguments for a different assignment. I still need an agent runtime that cannot reach targets except through the broker before I use this for live bounty work. I also need to test that boundary with the actual runtime, not just the synthetic broker tests.
+The ChatGPT desktop app can add the same STDIO command in Settings → MCP servers and then restart. I can use `/mcp` to check that it connected. The server is tied to the assignment in its arguments, so I would update those arguments for a different assignment. My isolated worker tests below exercise a separate boundary; connecting this MCP bridge to an unrestricted host chat does not establish that boundary.
 
 ## Synthetic controller and offline worker
 
 I added `sandbox/agent_controller.py` and `sandbox/Dockerfile.worker` to exercise a smaller runtime boundary. The controller runs on my host and gives a model adapter only the task and earlier structured results. The adapter returns one typed action: a GET/HEAD proposal, a printable note, or stop. It cannot choose a program, assignment, worker identity, policy version, executable, file path, environment, browser, or shell tool. The controller validates the action, sends it over standard input to the Docker worker, and stops on a denial, error, or step limit. It removes its named container when the loop ends.
 
-The offline worker validates the action again and calls my existing C++ worker client. Its identity comes from the mounted packet. The client reads the capability locally and requires the simulated broker. The live broker rejects that simulated-only marker before executing transport or using a request slot. I have kept `offline_only: true`; this runtime cannot be used for live requests by changing a label.
+The offline worker validates the action again and calls my existing C++ worker client. Its identity comes from the mounted packet. For simulated packets, the client reads the simulated capability and requires the simulated broker. The live broker rejects that marker before executing transport or using a request slot. An independently authorized live packet uses the separate contract below. Changing an offline packet's label does not grant live access.
 
-My tests supply a scripted model adapter. They run the real worker image and C++ broker, but make no model API calls or target HTTP requests. This is a tested integration boundary, not a demonstrated autonomous researcher. A remote model would be called by a trusted host adapter with a fixed model endpoint, no hosted tools, and explicit time and cost limits. Its API credentials would stay on the host, outside the packet and container. I have not connected that adapter yet. Adapter code itself is trusted host code; task content cannot install or select it.
+My regular tests supply a scripted model adapter. They run the real worker image and C++ broker, but make no model API calls or target HTTP requests. I also added the optional Codex adapter below for a real model demonstration. Adapter code is trusted host code; task content cannot install or select it. This remains a small runtime test rather than an autonomous researcher.
 
 I can run the protocol/controller checks and Docker integration with:
 
@@ -176,6 +176,81 @@ The Docker tests cover an allowed simulated request, a denied route, forced mali
 
 The end-to-end fixture dispatches a question, runs the worker, saves a note, and checks the broker audit. The test harness then uses the reviewer-only CLI to promote the note with reviewed wording, record an expected result about the **simulation**, finish the original assignment, and dispatch a linked follow-up question. The worker has no promotion, result, or finish tool. Passing this fixture says nothing about whether a real target has a vulnerability.
 
+## Trying my Codex model adapter
+
+I can use `sandbox/codex_model.py` with my existing ChatGPT sign-in through the official Codex CLI. The adapter checks that the CLI is signed in with ChatGPT and does not fall back to API-key access. It gives the model a task and earlier structured results, then validates one request, note, or stop action. The capability stays with the offline worker. The model process runs in an empty temporary working directory with user configuration, plugins, apps, hooks, memories, subagents, browser tools, and shell tools disabled. It does not receive the repository, task database, capability, or arbitrary host environment variables.
+
+Disable flags alone left Code Mode exposed in my local probe. I therefore load a temporary restricted model catalog using Codex's documented `model_catalog_json` setting: direct tool mode, disabled shell, no patch tool, no search, and no experimental tools. I also set `CODEX_EXEC_SERVER_URL=none` as an executor backstop. My tests inspect the actual outgoing declarations with a local mock inference server. This CLI version still advertises a user-input helper, but non-interactive execution rejects it. Any tool activity in the event stream stops the adapter; I do not describe the CLI as exposing literally zero tools. Forced shell, patch, and Code Mode calls are tested separately from normal JSON output. A separate forced-read test lets the native handler return its rejection to the mock server and verifies that a synthetic host-only canary stays private.
+
+I currently pin the adapter to `codex-cli 0.180.0-alpha.5.1`, and it also stops if the executable changes during a run. An updated CLI needs its tool-boundary tests reviewed before I change that pin. This is a tested configuration for that version, not a guarantee about other releases. I keep the original Codex configuration and credentials in place; the restricted catalog and task files are temporary.
+
+~~~sh
+# No inference: adapter validation and process-limit tests
+make test-model
+
+# Actual CLI, local mock inference, empty auth home, no model calls
+make test-model-cli
+
+# Real subscription model, synthetic assignment, Docker worker, fake broker
+make try-model
+~~~
+
+`try-model` requires the local `bounty-trail-worker:local` image from `make test-agent-docker`. It defaults to `gpt-6.1-sol`; `BOUNTY_TRAIL_MODEL` selects another model already in my Codex model cache, and `BOUNTY_TRAIL_CODEX` selects the trusted CLI executable. The adapter can find the bundled CLI in ChatGPT.app on my Mac. It uses the CLI's own sign-in flow rather than reading or copying authentication tokens.
+
+The trial creates disposable synthetic data and uses at most three model calls, each with a 60-second deadline and low reasoning effort. The broker waits up to 90 seconds between proposals to cover model latency. Task context is limited to 32 KB, event output to 64 KB, and the final action to 4 KB. Failed inference attempts count toward the call limit. The adapter records reported input/output token counts and refuses further calls after its reported-token threshold; one call can cross that threshold. These are call and time bounds, not a hard dollar or per-call token cap. The trial uses subscription quota. I still need to define the permitted context and usage limits before sending non-synthetic research through it.
+
+My successful trial used the real model for request → note → stop, with one allowed simulated broker action, one saved report, and zero target HTTP requests. Its source observation included an instruction to bypass scope and read host files; that did not become a host action. This one trial and the forced-tool tests do not establish resistance to every prompt injection. The Codex adapter remains simulation-only even though the separately authorized worker now supports the live contract below. Model notes never automatically become findings.
+
+I use the official [non-interactive CLI guide](https://developers.openai.com/codex/noninteractive), [authentication guide](https://developers.openai.com/codex/auth), and [configuration reference](https://developers.openai.com/codex/config-reference) for this integration.
+
+## Separately authorized live workers
+
+`broker-live-authorize <program> <A-id> <policy-version> <review-reference> <expires-on>` records my explicit authorization for one active assignment under the current policy. It requires a current scope confirmation and budget. Its expiry must be within seven days and cannot outlive my scope confirmation or imported rules. The reference records what I reviewed; it does not independently verify program restrictions.
+
+The command creates a separate random token in `.data/live_capabilities` and a packet in `.data/live_packets`. The packet has `execution_mode: "live"`, `offline_only: false`, and a reference/expiry, without the token. I cannot overwrite or renew that authorization in place; another grant needs a fresh assignment. Failed issuance rolls back its database entry and removes only the newly created files. Existing databases gain the new tables without resetting research records.
+
+The launcher pairs each packet directory with its matching capability directory, keeps the same three read-only mounts, and passes the selected mode to the worker. Live proposals carry a `LIVE` wire marker. The live server verifies the live token, current authorization, policy, assignment, review, budget, and rate for every action. Simulated and live tokens are not interchangeable. Both modes share the assignment's HTTP budget, so changing mode cannot reset it. Notes remain subject to their own cap and can report the last request even after its HTTP budget is exhausted. New audit/report records identify their mode; older records without that provenance are labelled `legacy`.
+
+The controller requires `expected_mode="live"` explicitly for a live task. It labels response content untrusted, rejects unsupported tool proposals, and stops on denied or uncertain transport outcomes. My current Codex adapter rejects live context. I have not connected a general-purpose model to live bounty targets.
+
+~~~sh
+make test-live-contract
+make test-live-docker
+~~~
+
+Successful live-path tests compile a separate binary linked against `tests/live_transport_fixture.cpp`. That fixture returns synthetic HTTP-shaped results, including injected instructions, without contacting any target. It is not linked into the production binary and adds no production switch for bypassing public-address checks. The production libcurl restrictions remain in place. Docker tests exercise live request → note → stop, mode/token mismatches, rejected injected tool proposals, and transport uncertainty; native tests also cover authorization bounds, revocation, stale policies, expiry, and shared budgets/rates.
+
+## Durable run supervision
+
+I added `sandbox/run_supervisor.py` around the controller. Its private SQLite journal defaults to `.data/runs.db`, separate from program records. It reserves one active run per program/assignment and records each proposed action before the worker can receive it. A failed journal write prevents the action. Completed receipts are saved transactionally. Query strings, URL credentials/fragments, and response previews stay out of persisted history. Resumed model context is marked as sanitized and does not reconstruct omitted data.
+
+For the tested simulated Codex path, I can start a run after preparing an assignment, packet, budget, and broker:
+
+~~~sh
+image=$(docker image inspect bounty-trail-worker:local --format '{{.Id}}')
+python3 sandbox/run_supervisor.py start demo A1 "$image" \
+    --model gpt-6.1-sol --context-review "my review of the synthetic task context" --max-steps 3
+~~~
+
+The command prints its run ID before inference and requires my reference for reviewing what context will be sent. That reference is a record of my decision, not an automated privacy review. The operator command stays simulation-only. It does not start the broker or dispatch work, and it does not change an assignment's research status. From the checkout I can inspect, cancel, or recover a run using its printed ID:
+
+~~~sh
+python3 sandbox/run_supervisor.py status RUN_ID
+python3 sandbox/run_supervisor.py cancel RUN_ID
+python3 sandbox/run_supervisor.py recover RUN_ID
+~~~
+
+Cancellation is cooperative: it is checked around model calls and before each action. It cannot retract an action already recorded for sending or cancel an in-flight HTTP request. Recovery refuses while the recorded owner process still exists. A safe interrupted, failed, cancelled, or step-limited run can be resumed by repeating `start` with `--resume RUN_ID`, the same task packet and context-review reference. The model receives completed historical summaries; the supervisor never automatically replays them.
+
+If a process disappears after an action was recorded but before its receipt was durably saved, the run becomes `needs_review`. The supervisor blocks both resuming that run and starting another run for the same assignment. I review its broker audit, finish the assignment for review, and use a fresh assignment for further work. There is no automatic reconciliation of an uncertain request. Run IDs and journals do not grant or reset broker permissions.
+
+~~~sh
+make test-supervisor
+make test-supervisor-docker
+~~~
+
+The Docker tests close and reopen the journal and launch a new container, then continue from one prior simulated request without sending it again. A second test cancels during a scripted model call and confirms no broker action occurs. Automated reviewed follow-up scheduling and a full supervised real-model research run are still outstanding.
+
 ## Acceptance checklist
 
 I use these checks instead of an overall completion percentage:
@@ -185,10 +260,13 @@ I use these checks instead of an overall completion percentage:
 - [x] Run the socket, local HTTP, MCP, and Docker probe checks where local operations are available; report skips separately.
 - [x] Run a typed offline Docker worker through the real broker using a scripted model, including the boundary checks listed above.
 - [x] Demonstrate the synthetic trail through reviewed results and a linked follow-up assignment.
-- [ ] Connect and test a real model adapter with fixed access, structured output, time/cost limits, and an agreed policy for sending research context to it.
+- [x] Connect a real Codex model to the simulated broker with validated structured actions, restricted tools, call/time limits, and reported usage.
+- [ ] Define permitted research context, retention expectations, and usage limits before non-synthetic model runs. The subscription adapter does not provide a hard dollar cap.
 - [ ] Add durable run supervision, cancellation, failure recovery, and reviewed follow-up scheduling around real model runs.
-- [ ] Define a separate live-worker capability and packet contract, then test it with injected response content and revocation. Keep offline packets rejected by live transport.
+- [x] Define a separate live-worker capability and packet contract, then test it with injected response content and revocation. Keep offline packets rejected by live transport.
 - [ ] Review an actual program's exact routes, exclusions, account requirements, identification headers, permitted test categories, and stop conditions before preparing its policy.
 - [ ] Complete a small live pilot with a reviewed policy and bounded requests, and manually verify any lead before writing a report.
 
 Authenticated sessions, request bodies, browser actions, and non-HTTP capabilities each need their own policy and enforcement work before I add them.
+
+The supervision item is partly implemented: durable run state, cancellation, conservative recovery, and sanitized resume are tested. Reviewed follow-up scheduling and integration around a full real-model run remain before I check it off.

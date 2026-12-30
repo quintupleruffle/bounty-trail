@@ -192,6 +192,15 @@ public:
             "policy_version INTEGER NOT NULL, token TEXT NOT NULL UNIQUE, "
             "revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)), "
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS broker_live_authorizations ("
+            "assignment_id INTEGER PRIMARY KEY REFERENCES assignments(id), "
+            "policy_version INTEGER NOT NULL, token TEXT NOT NULL UNIQUE, "
+            "source_reference TEXT NOT NULL, expires_on TEXT NOT NULL, "
+            "revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)), "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS broker_audit_modes ("
+            "audit_id INTEGER PRIMARY KEY REFERENCES broker_audit(id), "
+            "execution_mode TEXT NOT NULL CHECK(execution_mode IN ('simulated','live')));"
             "CREATE TABLE IF NOT EXISTS broker_protocol_audit ("
             "id INTEGER PRIMARY KEY, reason TEXT NOT NULL, "
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
@@ -202,6 +211,9 @@ public:
             "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
             "CREATE INDEX IF NOT EXISTS reports_by_assignment "
             "ON worker_reports(assignment_id,id);"
+            "CREATE TABLE IF NOT EXISTS worker_report_modes ("
+            "report_id INTEGER PRIMARY KEY REFERENCES worker_reports(id), "
+            "execution_mode TEXT NOT NULL CHECK(execution_mode IN ('simulated','live')));"
             "CREATE TABLE IF NOT EXISTS report_promotions ("
             "report_id INTEGER PRIMARY KEY REFERENCES worker_reports(id), "
             "observation_id INTEGER NOT NULL UNIQUE REFERENCES items(id), "
@@ -1341,6 +1353,22 @@ bool same_capability(const string& expected, const string& supplied) {
     return difference == 0;
 }
 
+bool valid_live_capability(Database& db, int assignment_id, int version,
+                           const string& token, const string& today) {
+    Statement query(db.raw(),
+        "SELECT policy_version,token,revoked,expires_on "
+        "FROM broker_live_authorizations WHERE assignment_id=?");
+    sqlite3_bind_int(query.get(), 1, assignment_id);
+    const int step = sqlite3_step(query.get());
+    if (step == SQLITE_DONE) return false;
+    if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+    const string expiry = column_text(query.get(), 3);
+    return sqlite3_column_int(query.get(), 0) == version &&
+           sqlite3_column_int(query.get(), 2) == 0 &&
+           valid_scope_date(expiry) && expiry >= today &&
+           same_capability(column_text(query.get(), 1), token);
+}
+
 void set_broker_budget(Database& db, int assignment_id, int max_requests,
                        int max_per_minute) {
     Transaction transaction(db);
@@ -1382,7 +1410,14 @@ void revoke_broker_capability(Database& db, int assignment_id,
         "WHERE assignment_id=? AND revoked=0");
     sqlite3_bind_int(update.get(), 1, assignment_id);
     done(db, update.get());
-    if (sqlite3_changes(db.raw()) != 1)
+    int revoked = sqlite3_changes(db.raw());
+    Statement live_update(db.raw(),
+        "UPDATE broker_live_authorizations SET revoked=1 "
+        "WHERE assignment_id=? AND revoked=0");
+    sqlite3_bind_int(live_update.get(), 1, assignment_id);
+    done(db, live_update.get());
+    revoked += sqlite3_changes(db.raw());
+    if (revoked == 0)
         throw runtime_error("No active worker capability to revoke");
     add_event(db, assignment.work, "capability_revoked", reason);
     transaction.commit();
@@ -1421,7 +1456,9 @@ void write_private_file(const fs::path& path, const string& data) {
     }
 }
 
-void save_broker_packet(Database& db, const string& program, int assignment_id) {
+void save_broker_packet(Database& db, const string& program, int assignment_id,
+                         bool live = false, int approved_version = 0,
+                         const string& reference = "", const string& expires_on = "") {
     Transaction transaction(db);
     const Assignment assignment = require_assignment(db, assignment_id);
     const Work work = require_work(db, assignment.work);
@@ -1472,8 +1509,35 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
     const vector<ScopeRule> rules = load_scope_rules(db);
     if (rules.empty()) throw runtime_error("Scope policy has no rules");
     for (const ScopeRule& rule : rules) validate_scope_rule(rule);
-    const fs::path packet_directory = fs::path(".data") / "packets";
-    const fs::path capability_directory = fs::path(".data") / "capabilities";
+    if (live) {
+        const string today = today_local();
+        if (approved_version != version)
+            throw runtime_error("Live authorization policy version changed");
+        if (!valid_text(reference, 500) || !valid_scope_date(expires_on) ||
+            expires_on < today || expires_on > local_date_offset(7) ||
+            expires_on > review_expires_on)
+            throw runtime_error("Live authorization reference or expiry is invalid");
+        if (requests_used >= max_requests)
+            throw runtime_error("Live authorization requires remaining request budget");
+        for (const ScopeRule& rule : rules)
+            if (rule.reviewed_on > today || rule.expires_on < expires_on)
+                throw runtime_error("Live authorization outlasts a scope rule");
+        token = new_capability_token();
+        Statement insert(db.raw(),
+            "INSERT INTO broker_live_authorizations(assignment_id,policy_version,"
+            "token,source_reference,expires_on) VALUES(?,?,?,?,?)");
+        sqlite3_bind_int(insert.get(), 1, assignment_id);
+        sqlite3_bind_int(insert.get(), 2, version);
+        bind_text(insert.get(), 3, token);
+        bind_text(insert.get(), 4, reference);
+        bind_text(insert.get(), 5, expires_on);
+        done(db, insert.get());
+        add_event(db, assignment.work, "live_authorized", reference + "; expires " + expires_on);
+    }
+    const fs::path packet_directory = fs::path(".data") /
+        (live ? "live_packets" : "packets");
+    const fs::path capability_directory = fs::path(".data") /
+        (live ? "live_capabilities" : "capabilities");
     private_directory(packet_directory);
     private_directory(capability_directory);
     const string stem = program + "-A" + to_string(assignment_id);
@@ -1502,7 +1566,9 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
         observation_source = column_text(observation.get(), 1);
     }
     ostringstream packet;
-    packet << "{\"offline_only\":true,\"recorded_content_untrusted\":true,"
+    packet << "{\"offline_only\":" << (live ? "false" : "true")
+           << ",\"execution_mode\":" << json_escape(live ? "live" : "simulated")
+           << ",\"recorded_content_untrusted\":true,"
               "\"scope_rules_guidance_only\":true,\"assignment_id\":" << assignment_id
            << ",\"worker\":" << json_escape(assignment.worker)
            << ",\"policy_version\":" << version
@@ -1519,6 +1585,8 @@ void save_broker_packet(Database& db, const string& program, int assignment_id) 
            << ",\"text\":" << json_escape(observation_text)
            << ",\"source\":" << json_escape(observation_source)
            << "}"
+           << (live ? ",\"live_authorization\":{\"reference\":" + json_escape(reference) +
+                      ",\"expires_on\":" + json_escape(expires_on) + "}" : "")
            << ",\"observed_assets_unverified\":";
     print_observed_asset_links(db, observation_id, packet);
     packet << ",\"tests\":[";
@@ -1593,18 +1661,23 @@ bool execute_broker_action(Database& db, int assignment_id,
         throw runtime_error("Could not read current time");
     {
         if (require_capability) {
-            Statement query(db.raw(),
-                "SELECT policy_version,token,revoked FROM broker_capabilities "
-                "WHERE assignment_id=?");
-            sqlite3_bind_int(query.get(), 1, assignment_id);
-            const int step = sqlite3_step(query.get());
-            if (step == SQLITE_ROW) {
-                context.capability_valid =
-                    sqlite3_column_int(query.get(), 0) == context.policy_version &&
-                    sqlite3_column_int(query.get(), 2) == 0 &&
-                    same_capability(column_text(query.get(), 1), capability);
-            } else if (step != SQLITE_DONE) {
-                throw runtime_error(sqlite3_errmsg(db.raw()));
+            if (live) {
+                context.capability_valid = valid_live_capability(
+                    db, assignment_id, context.policy_version, capability, context.today);
+            } else {
+                Statement query(db.raw(),
+                    "SELECT policy_version,token,revoked FROM broker_capabilities "
+                    "WHERE assignment_id=?");
+                sqlite3_bind_int(query.get(), 1, assignment_id);
+                const int step = sqlite3_step(query.get());
+                if (step == SQLITE_ROW) {
+                    context.capability_valid =
+                        sqlite3_column_int(query.get(), 0) == context.policy_version &&
+                        sqlite3_column_int(query.get(), 2) == 0 &&
+                        same_capability(column_text(query.get(), 1), capability);
+                } else if (step != SQLITE_DONE) {
+                    throw runtime_error(sqlite3_errmsg(db.raw()));
+                }
             }
         }
     }
@@ -1688,6 +1761,11 @@ bool execute_broker_action(Database& db, int assignment_id,
             sqlite3_bind_int(insert.get(), 8, record.rule_id);
             done(db, insert.get());
             audit_id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+            Statement mode(db.raw(),
+                "INSERT INTO broker_audit_modes(audit_id,execution_mode) VALUES(?,?)");
+            sqlite3_bind_int(mode.get(), 1, audit_id);
+            bind_text(mode.get(), 2, live ? "live" : "simulated");
+            done(db, mode.get());
             transaction.commit();
         },
         [&](const ScopeTarget& target) {
@@ -1713,6 +1791,7 @@ bool execute_broker_action(Database& db, int assignment_id,
     }
     output << "{\"allowed\":" << (result.allowed ? "true" : "false")
            << ",\"reason\":" << json_escape(result.reason)
+           << ",\"execution_mode\":" << json_escape(live ? "live" : "simulated")
            << ",\"policy_version\":" << context.policy_version
            << ",\"rule_id\":" << result.rule_id
            << ",\"fake_transport_called\":" << (fake_calls ? "true" : "false");
@@ -1773,7 +1852,7 @@ SocketProposal parse_socket_action(const string& line) {
              fields[3], fields[4]}, fields[5]};
 }
 
-string save_worker_report(Database& db, const string& line) {
+string save_worker_report(Database& db, const string& line, bool live) {
     const vector<string> fields = socket_fields(line);
     if (fields[0] != "REPORT" || !valid_name(fields[2]) ||
         !valid_text(fields[4], 500))
@@ -1790,6 +1869,12 @@ string save_worker_report(Database& db, const string& line) {
         reason = "worker does not own assignment";
     else if (version != scope_policy_version(db))
         reason = "policy version changed";
+    else if (live && !scope_confirmation_current(db, version, today_local()))
+        reason = "scope review missing or expired";
+    else if (live) {
+        if (!valid_live_capability(db, assignment_id, version, fields[5], today_local()))
+            reason = "live worker authorization missing, expired, or invalid";
+    }
     else {
         Statement capability(db.raw(),
             "SELECT policy_version,token,revoked FROM broker_capabilities "
@@ -1821,10 +1906,17 @@ string save_worker_report(Database& db, const string& line) {
         sqlite3_bind_int(insert.get(), 3, version);
         bind_text(insert.get(), 4, fields[4]);
         done(db, insert.get());
+        const int report_id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+        Statement mode(db.raw(),
+            "INSERT INTO worker_report_modes(report_id,execution_mode) VALUES(?,?)");
+        sqlite3_bind_int(mode.get(), 1, report_id);
+        bind_text(mode.get(), 2, live ? "live" : "simulated");
+        done(db, mode.get());
     }
     transaction.commit();
     return string("{\"saved\":") + (reason.empty() ? "true" : "false") +
            ",\"reason\":" + json_escape(reason.empty() ? "report saved" : reason) +
+           ",\"execution_mode\":" + json_escape(live ? "live" : "simulated") +
            ",\"network_request_sent\":false}\n";
 }
 
@@ -1834,11 +1926,13 @@ void serve_broker(Database& db, int max_actions, int idle_seconds, bool live) {
         idle_seconds,
         [&](const string& line) {
             const bool simulated_only = line.rfind("SIMULATED\t", 0) == 0;
-            if (simulated_only && live)
-                throw runtime_error("Simulated worker cannot use live transport");
-            const string action = simulated_only ? line.substr(10) : line;
+            const bool live_only = line.rfind("LIVE\t", 0) == 0;
+            if ((live && !live_only) || (!live && live_only))
+                throw runtime_error("Worker execution mode does not match broker transport");
+            const string action = simulated_only ? line.substr(10) :
+                                  (live_only ? line.substr(5) : line);
             if (action.rfind("REPORT\t", 0) == 0)
-                return save_worker_report(db, action);
+                return save_worker_report(db, action, live);
             const SocketProposal proposal = parse_socket_action(action);
             ostringstream response;
             execute_broker_action(db, proposal.action.assignment_id,
@@ -1921,8 +2015,10 @@ void promote_worker_report(Database& db, int report_id,
 void print_worker_reports(Database& db, int assignment_id) {
     require_assignment(db, assignment_id);
     Statement query(db.raw(),
-        "SELECT r.id,r.worker,r.policy_version,r.note,r.created,p.observation_id "
+        "SELECT r.id,r.worker,r.policy_version,r.note,r.created,p.observation_id,"
+        "COALESCE(m.execution_mode,'legacy') "
         "FROM worker_reports r LEFT JOIN report_promotions p ON p.report_id=r.id "
+        "LEFT JOIN worker_report_modes m ON m.report_id=r.id "
         "WHERE r.assignment_id=? ORDER BY r.id");
     sqlite3_bind_int(query.get(), 1, assignment_id);
     cout << '[';
@@ -1940,7 +2036,7 @@ void print_worker_reports(Database& db, int assignment_id) {
              << ",\"promoted_observation_id\":";
         if (sqlite3_column_type(query.get(), 5) == SQLITE_NULL) cout << "null";
         else cout << sqlite3_column_int(query.get(), 5);
-        cout << '}';
+        cout << ",\"execution_mode\":" << json_escape(column_text(query.get(), 6)) << '}';
     }
     if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
     cout << "]\n";
@@ -1951,8 +2047,9 @@ void print_broker_audit(Database& db, int assignment_id) {
         "SELECT a.id,a.worker,a.policy_version,a.method,a.target_without_query,"
         "a.allowed,a.reason,a.rule_id,a.created,"
         "COALESCE(o.state,CASE WHEN a.allowed=0 THEN 'not_run' ELSE 'pending' END),"
-        "o.http_status,COALESCE(o.error,'') "
+        "o.http_status,COALESCE(o.error,''),COALESCE(m.execution_mode,'legacy') "
         "FROM broker_audit a LEFT JOIN broker_transport_outcomes o ON o.audit_id=a.id "
+        "LEFT JOIN broker_audit_modes m ON m.audit_id=a.id "
         "WHERE a.assignment_id=? ORDER BY a.id");
     sqlite3_bind_int(query.get(), 1, assignment_id);
     cout << '[';
@@ -1978,6 +2075,7 @@ void print_broker_audit(Database& db, int assignment_id) {
         if (sqlite3_column_type(query.get(), 10) == SQLITE_NULL) cout << "null";
         else cout << sqlite3_column_int(query.get(), 10);
         cout << ",\"transport_error\":" << json_escape(column_text(query.get(), 11))
+             << ",\"execution_mode\":" << json_escape(column_text(query.get(), 12))
              << '}';
     }
     if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
@@ -2108,6 +2206,44 @@ void print_broker_status(Database& db, const string& program, int assignment_id)
     if (!packet_present) blockers.push_back("packet_missing_or_unsafe");
     if (!token_present || !token_matches)
         blockers.push_back("capability_file_missing_or_invalid");
+    bool live_configured = false;
+    bool live_revoked = false;
+    bool live_policy_current = false;
+    bool live_authorization_current = false;
+    bool live_token_matches = false;
+    string live_reference;
+    string live_expiry;
+    {
+        Statement query(db.raw(),
+            "SELECT policy_version,token,source_reference,expires_on,revoked "
+            "FROM broker_live_authorizations WHERE assignment_id=?");
+        sqlite3_bind_int(query.get(), 1, assignment_id);
+        const int step = sqlite3_step(query.get());
+        if (step == SQLITE_ROW) {
+            live_configured = true;
+            live_policy_current = sqlite3_column_int(query.get(), 0) == current_policy;
+            const string live_token = column_text(query.get(), 1);
+            live_reference = column_text(query.get(), 2);
+            live_expiry = column_text(query.get(), 3);
+            live_revoked = sqlite3_column_int(query.get(), 4) != 0;
+            live_authorization_current = live_policy_current && !live_revoked &&
+                valid_scope_date(live_expiry) && live_expiry >= today_local();
+            const fs::path live_path = fs::path(".data/live_capabilities") / (stem + ".token");
+            if (private_regular_file(live_path, 65)) {
+                ifstream file(live_path, ios::binary);
+                string supplied((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+                if (file.good() || file.eof()) {
+                    if (supplied.size() == 65 && supplied.back() == '\n') supplied.pop_back();
+                    live_token_matches = same_capability(live_token, supplied);
+                }
+            }
+        } else if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
+    const bool live_ready = assignment.state == "active" && work.state == "assigned" &&
+        scope_confirmed && rules_current && budget_configured &&
+        budget_policy == current_policy && used_requests < max_requests &&
+        recent_requests < per_minute && live_authorization_current && live_token_matches &&
+        private_regular_file(fs::path(".data/live_packets") / (stem + ".json"), 64 * 1024);
     transaction.commit();
     cout << "{\"assignment_id\":" << assignment_id
          << ",\"worker\":" << json_escape(assignment.worker)
@@ -2140,7 +2276,14 @@ void print_broker_status(Database& db, const string& program, int assignment_id)
          << ",\"revoked\":" << (capability_revoked ? "true" : "false")
          << ",\"policy_current\":"
          << (capability_configured && capability_policy == current_policy
-             ? "true" : "false") << "}}\n";
+             ? "true" : "false") << '}'
+         << ",\"live_authorization\":{\"configured\":" << (live_configured ? "true" : "false")
+         << ",\"policy_current\":" << (live_policy_current ? "true" : "false")
+         << ",\"revoked\":" << (live_revoked ? "true" : "false")
+         << ",\"current\":" << (live_authorization_current ? "true" : "false")
+         << ",\"reference\":" << json_escape(live_reference)
+         << ",\"expires_on\":" << json_escape(live_expiry) << '}'
+         << ",\"live_worker_setup_ready\":" << (live_ready ? "true" : "false") << "}\n";
 }
 
 int import_routes(Database& db, const fs::path& path, const string& host) {
@@ -2313,6 +2456,7 @@ void usage() {
          << "  bounty-trail scope-batch <program> <requests.csv>\n"
          << "  bounty-trail broker-budget <program> <A-id> <max-requests> <per-minute>\n"
          << "  bounty-trail broker-packet <program> <A-id>\n"
+         << "  bounty-trail broker-live-authorize <program> <A-id> <policy-version> <review-reference> <expires-on>\n"
          << "  bounty-trail broker-revoke <program> <A-id> <reason>\n"
          << "  bounty-trail broker-simulate <program> <A-id> <worker> <policy-version> <METHOD> <http(s)-url>\n"
          << "  bounty-trail broker-serve-once <program>\n"
@@ -2419,6 +2563,10 @@ int main(int argc, char* argv[]) {
                 number_arg(argv[5], 1, 120, "requests per minute"));
         } else if (command == "broker-packet" && argc == 4) {
             save_broker_packet(db, name, record_id(argv[3], 'A'));
+        } else if (command == "broker-live-authorize" && argc == 7 &&
+                   valid_text(argv[5], 500)) {
+            save_broker_packet(db, name, record_id(argv[3], 'A'), true,
+                number_arg(argv[4], 1, INT_MAX, "policy version"), argv[5], argv[6]);
         } else if (command == "broker-revoke" && argc == 5 &&
                    valid_text(argv[4], 500)) {
             revoke_broker_capability(db, record_id(argv[3], 'A'), argv[4]);

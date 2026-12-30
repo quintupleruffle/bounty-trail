@@ -50,6 +50,8 @@ assignment=${assignment%% *}
 "$root/bounty-trail" scope-confirm live 1 "synthetic local policy" "$review_until" >/dev/null
 "$root/bounty-trail" broker-budget live "$assignment" 2 2 >/dev/null
 "$root/bounty-trail" broker-packet live "$assignment" >/dev/null
+"$root/bounty-trail" broker-live-authorize live "$assignment" 1 \
+    "synthetic local live review" "$review_until" >/dev/null
 
 "$root/bounty-trail" broker-serve-live live 2 10 > server.out 2> server.err &
 server_pid=$!
@@ -64,7 +66,8 @@ else:
 PY
 
 export BOUNTY_TRAIL_BROKER_SOCKET="$tmp/.data/broker_socket/bounty-trail-broker.sock"
-export BOUNTY_TRAIL_CAPABILITY_FILE="$tmp/.data/capabilities/live-${assignment}.token"
+export BOUNTY_TRAIL_CAPABILITY_FILE="$tmp/.data/live_capabilities/live-${assignment}.token"
+export BOUNTY_TRAIL_EXECUTION_MODE=live
 if "$root/bounty-trail-worker" "$assignment" worker_one 1 GET \
     http://127.0.0.1/ok > failed.json; then
     echo "live broker accepted a private address" >&2

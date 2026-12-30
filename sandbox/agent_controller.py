@@ -1,6 +1,6 @@
 """A bounded host loop. A model adapter is trusted code, its output is data.
 
-My tests supply a scripted adapter. A remote-model adapter is not installed here.
+My tests supply a scripted adapter or the optional host-side CodexModel adapter.
 The adapter receives context only, never the worker capability or host tools.
 """
 
@@ -14,6 +14,7 @@ import time
 import uuid
 
 from agent_protocol import ProtocolError, decode, validate_action
+from offline_worker import broker_response_state, packet_execution_mode
 
 
 class DockerWorker:
@@ -80,20 +81,21 @@ class DockerWorker:
             self.process.stdout.close()
 
 
-def run_agent(worker, model, max_steps=10):
+def run_agent(worker, model, max_steps=10, *, expected_mode="simulated"):
     """Call a trusted, timeout-bounded adapter for one typed action per step.
 
     An API adapter must supply its own model timeout and cost limit. This loop
     does not run an arbitrary CLI or load code selected by a task packet.
     """
     try:
+        if expected_mode not in ("simulated", "live"):
+            raise ProtocolError("Invalid expected worker execution mode")
         if type(max_steps) is not int or not 1 <= max_steps <= 99:
             raise ProtocolError("Model step limit must be between 1 and 99")
         task = worker.read(limit=66560)
-        if task.get("execution_mode") != "simulated" or \
-                not isinstance(task.get("packet"), dict) or \
-                task["packet"].get("offline_only") is not True:
-            raise ProtocolError("Expected a simulated offline task")
+        if task.get("execution_mode") != expected_mode or \
+                packet_execution_mode(task.get("packet")) != expected_mode:
+            raise ProtocolError("Worker task does not match expected execution mode")
         context = {"task": task, "steps": []}
         for _ in range(max_steps):
             action = validate_action(model(deepcopy(context)))
@@ -103,13 +105,9 @@ def run_agent(worker, model, max_steps=10):
                 if response.get("stopped") is not True:
                     raise ProtocolError("Worker did not acknowledge stop")
                 return {"state": "stopped", **context}
-            broker = response.get("broker")
-            if not isinstance(broker, dict) or broker.get("network_request_sent") is not False:
-                raise ProtocolError("Expected a simulated broker decision")
-            accepted = broker.get("allowed") if action["action"] == "request" \
-                else broker.get("saved")
-            if accepted is not True:
-                return {"state": "blocked", **context}
+            state = broker_response_state(expected_mode, action, response.get("broker"))
+            if state != "accepted":
+                return {"state": state, **context}
         return {"state": "step_limit", **context}
     finally:
         worker.close()
