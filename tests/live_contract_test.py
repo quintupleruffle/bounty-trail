@@ -311,6 +311,23 @@ class LiveDockerTest(LiveFixture, unittest.TestCase):
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0]["execution_mode"], "live")
 
+    def test_research_loop_compares_fixture_statuses_through_real_broker_and_worker(self):
+        from research_loop import ResearchLoop
+        from research_loop_test import Model, PLAN, FINISH
+        from run_supervisor import RunJournal, supervise
+        journal = RunJournal(self.root / ".data/runs.db")
+        self.addCleanup(journal.close)
+        loop = ResearchLoop(Model([PLAN, FINISH]), journal, "fixture_research", max_experiments=1)
+        result = supervise(self.worker(), loop, journal, "live", int(self.assignment[1:]),
+            run_id="fixture_research", expected_mode="live", context_reference="network-free fixture")
+        self.assertEqual(result["state"], "stopped")
+        self.assertEqual(self.used(), 3)
+        observed = loop.experiments()[0]["result"]
+        self.assertEqual(observed["http_statuses"], [200, 404, 200])
+        self.assertEqual(observed["outcome"], "expected")
+        self.assertFalse(observed["security_finding"])
+        self.assertNotIn("body_base64", json.dumps(journal.history("fixture_research")))
+
     def test_injected_tool_proposal_cannot_escape_controller(self):
         def model(context):
             if not context["steps"]:

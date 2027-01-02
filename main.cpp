@@ -218,6 +218,18 @@ public:
             "report_id INTEGER PRIMARY KEY REFERENCES worker_reports(id), "
             "observation_id INTEGER NOT NULL UNIQUE REFERENCES items(id), "
             "reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+            "CREATE TABLE IF NOT EXISTS dispatch_receipts ("
+            "request_key TEXT PRIMARY KEY, assignment_id INTEGER NOT NULL UNIQUE "
+            "REFERENCES assignments(id), worker TEXT NOT NULL, accounts INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS followup_proposals ("
+            "id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL UNIQUE REFERENCES worker_reports(id), "
+            "question TEXT NOT NULL, task TEXT NOT NULL, why TEXT NOT NULL, "
+            "accounts INTEGER NOT NULL CHECK(accounts BETWEEN 0 AND 2), "
+            "state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','accepted','rejected')), "
+            "review_reference TEXT NOT NULL DEFAULT '', reviewed_observation TEXT NOT NULL DEFAULT '', "
+            "priority INTEGER, reviewed_accounts INTEGER, "
+            "child_work INTEGER UNIQUE REFERENCES work_items(id), "
+            "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_at TEXT);"
         );
         } catch (...) {
             sqlite3_close(db_);
@@ -537,9 +549,8 @@ void add_event(Database& db, int work, const string& action, const string& detai
     done(db, query.get());
 }
 
-int queue_work(Database& db, int question, int priority, int accounts,
-               const string& task, const string& why) {
-    Transaction transaction(db);
+int queue_work_locked(Database& db, int question, int priority, int accounts,
+                      const string& task, const string& why) {
     Statement query(db.raw(),
         "INSERT INTO work_items(question,priority,accounts,task,why) "
         "VALUES(?,?,?,?,?)");
@@ -551,6 +562,13 @@ int queue_work(Database& db, int question, int priority, int accounts,
     done(db, query.get());
     const int id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
     add_event(db, id, "queued", "Q" + to_string(question));
+    return id;
+}
+
+int queue_work(Database& db, int question, int priority, int accounts,
+               const string& task, const string& why) {
+    Transaction transaction(db);
+    const int id = queue_work_locked(db, question, priority, accounts, task, why);
     transaction.commit();
     return id;
 }
@@ -578,8 +596,25 @@ void print_backlog(Database& db, const vector<Item>& items) {
     if (!any) cout << "No work queued.\n";
 }
 
-void dispatch_work(Database& db, const string& worker, int accounts) {
+void dispatch_work(Database& db, const string& worker, int accounts,
+                   const string& request_key = "") {
     Transaction transaction(db);
+    if (!request_key.empty()) {
+        Statement receipt(db.raw(),
+            "SELECT assignment_id,worker,accounts FROM dispatch_receipts WHERE request_key=?");
+        bind_text(receipt.get(), 1, request_key);
+        const int step = sqlite3_step(receipt.get());
+        if (step == SQLITE_ROW) {
+            if (column_text(receipt.get(), 1) != worker ||
+                sqlite3_column_int(receipt.get(), 2) != accounts)
+                throw runtime_error("Dispatch key already has different settings");
+            const int id = sqlite3_column_int(receipt.get(), 0);
+            transaction.commit();
+            cout << "A" << id << " already reserved for this dispatch key\n";
+            return;
+        }
+        if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    }
     {
         Statement query(db.raw(),
             "SELECT id FROM assignments WHERE worker=? AND state='active' LIMIT 1");
@@ -618,6 +653,15 @@ void dispatch_work(Database& db, const string& worker, int accounts) {
     bind_text(assignment.get(), 2, worker);
     done(db, assignment.get());
     const int id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+    if (!request_key.empty()) {
+        Statement receipt(db.raw(),
+            "INSERT INTO dispatch_receipts(request_key,assignment_id,worker,accounts) VALUES(?,?,?,?)");
+        bind_text(receipt.get(), 1, request_key);
+        sqlite3_bind_int(receipt.get(), 2, id);
+        bind_text(receipt.get(), 3, worker);
+        sqlite3_bind_int(receipt.get(), 4, accounts);
+        done(db, receipt.get());
+    }
     add_event(db, work, "assigned", "A" + to_string(id) + " to " + worker);
     transaction.commit();
     cout << "A" << id << " assigned W" << work << " to " << worker << '\n';
@@ -644,6 +688,22 @@ void print_observed_asset_links(Database& db, int observation, ostream& output) 
     output << ']';
 }
 
+void print_followup_source(Database& db, int work, ostream& output) {
+    Statement query(db.raw(),
+        "SELECT f.id,f.report_id,r.assignment_id,f.review_reference,COALESCE(m.execution_mode,'legacy') "
+        "FROM followup_proposals f JOIN worker_reports r ON r.id=f.report_id "
+        "LEFT JOIN worker_report_modes m ON m.report_id=r.id WHERE f.child_work=? AND f.state='accepted'");
+    sqlite3_bind_int(query.get(), 1, work);
+    const int step = sqlite3_step(query.get());
+    if (step == SQLITE_DONE) { output << "null"; return; }
+    if (step != SQLITE_ROW) throw runtime_error(sqlite3_errmsg(db.raw()));
+    output << "{\"proposal_id\":" << sqlite3_column_int(query.get(), 0)
+           << ",\"report_id\":" << sqlite3_column_int(query.get(), 1)
+           << ",\"assignment_id\":" << sqlite3_column_int(query.get(), 2)
+           << ",\"review_reference\":" << json_escape(column_text(query.get(), 3))
+           << ",\"execution_mode\":" << json_escape(column_text(query.get(), 4)) << '}';
+}
+
 void print_packet(Database& db, const vector<Item>& items, int assignment_id) {
     const Assignment assignment = require_assignment(db, assignment_id);
     if (assignment.state != "active") throw runtime_error("Assignment is no longer active");
@@ -661,7 +721,9 @@ void print_packet(Database& db, const vector<Item>& items, int assignment_id) {
         first = false;
         cout << json_escape(item.text);
     }
-    cout << "],\"assignment\":{\"id\":" << assignment.id
+    cout << "],\"followup_source\":";
+    print_followup_source(db, work.id, cout);
+    cout << ",\"assignment\":{\"id\":" << assignment.id
          << ",\"worker\":" << json_escape(assignment.worker)
          << ",\"state\":" << json_escape(assignment.state)
          << "},\"work\":{\"id\":" << work.id
@@ -1615,7 +1677,9 @@ void save_broker_packet(Database& db, const string& program, int assignment_id,
         }
         if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
     }
-    packet << "],\"scope_rules\":[";
+    packet << "],\"followup_source\":";
+    print_followup_source(db, work.id, packet);
+    packet << ",\"scope_rules\":[";
     for (size_t i = 0; i < rules.size(); ++i) {
         const ScopeRule& rule = rules[i];
         if (i) packet << ',';
@@ -1863,6 +1927,7 @@ string save_worker_report(Database& db, const string& line, bool live) {
     const Assignment assignment = require_assignment(db, assignment_id);
     const Work work = require_work(db, assignment.work);
     string reason;
+    int report_id = 0;
     if (assignment.state != "active" || work.state != "assigned")
         reason = "assignment is not active";
     else if (assignment.worker != fields[2])
@@ -1906,7 +1971,7 @@ string save_worker_report(Database& db, const string& line, bool live) {
         sqlite3_bind_int(insert.get(), 3, version);
         bind_text(insert.get(), 4, fields[4]);
         done(db, insert.get());
-        const int report_id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+        report_id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
         Statement mode(db.raw(),
             "INSERT INTO worker_report_modes(report_id,execution_mode) VALUES(?,?)");
         sqlite3_bind_int(mode.get(), 1, report_id);
@@ -1915,6 +1980,7 @@ string save_worker_report(Database& db, const string& line, bool live) {
     }
     transaction.commit();
     return string("{\"saved\":") + (reason.empty() ? "true" : "false") +
+           (report_id ? ",\"report_id\":" + to_string(report_id) : "") +
            ",\"reason\":" + json_escape(reason.empty() ? "report saved" : reason) +
            ",\"execution_mode\":" + json_escape(live ? "live" : "simulated") +
            ",\"network_request_sent\":false}\n";
@@ -2010,6 +2076,153 @@ void promote_worker_report(Database& db, int report_id,
     transaction.commit();
     cout << "O" << observation << " added from worker report P"
          << report_id << '\n';
+}
+
+void print_followups(Database& db, int assignment_id = 0) {
+    Statement query(db.raw(),
+        "SELECT f.id,f.report_id,r.assignment_id,f.question,f.task,f.why,f.accounts,"
+        "f.state,f.review_reference,f.child_work,COALESCE(m.execution_mode,'legacy'),r.note "
+        "FROM followup_proposals f JOIN worker_reports r ON r.id=f.report_id "
+        "LEFT JOIN worker_report_modes m ON m.report_id=r.id "
+        "WHERE (?=0 OR r.assignment_id=?) ORDER BY f.id");
+    sqlite3_bind_int(query.get(), 1, assignment_id);
+    sqlite3_bind_int(query.get(), 2, assignment_id);
+    cout << '[';
+    bool first = true;
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        if (!first) cout << ',';
+        first = false;
+        cout << "{\"id\":" << sqlite3_column_int(query.get(), 0)
+             << ",\"report_id\":" << sqlite3_column_int(query.get(), 1)
+             << ",\"assignment_id\":" << sqlite3_column_int(query.get(), 2)
+             << ",\"question\":" << json_escape(column_text(query.get(), 3))
+             << ",\"task\":" << json_escape(column_text(query.get(), 4))
+             << ",\"why\":" << json_escape(column_text(query.get(), 5))
+             << ",\"accounts_needed\":" << sqlite3_column_int(query.get(), 6)
+             << ",\"state\":" << json_escape(column_text(query.get(), 7))
+             << ",\"review_reference\":" << json_escape(column_text(query.get(), 8))
+             << ",\"child_work\":";
+        if (sqlite3_column_type(query.get(), 9) == SQLITE_NULL) cout << "null";
+        else cout << sqlite3_column_int(query.get(), 9);
+        cout << ",\"execution_mode\":" << json_escape(column_text(query.get(), 10))
+             << ",\"source_note\":" << json_escape(column_text(query.get(), 11))
+             << ",\"content_untrusted\":true}";
+    }
+    if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+    cout << "]\n";
+}
+
+void propose_followup(Database& db, int report_id, const string& question,
+                      const string& task, const string& why, int accounts) {
+    Transaction transaction(db);
+    Statement source(db.raw(), "SELECT id FROM worker_reports WHERE id=?");
+    sqlite3_bind_int(source.get(), 1, report_id);
+    if (sqlite3_step(source.get()) != SQLITE_ROW)
+        throw runtime_error("Worker report was not found");
+    Statement existing(db.raw(),
+        "SELECT id,question,task,why,accounts FROM followup_proposals WHERE report_id=?");
+    sqlite3_bind_int(existing.get(), 1, report_id);
+    const int step = sqlite3_step(existing.get());
+    int id = 0;
+    if (step == SQLITE_ROW) {
+        if (column_text(existing.get(), 1) != question || column_text(existing.get(), 2) != task ||
+            column_text(existing.get(), 3) != why || sqlite3_column_int(existing.get(), 4) != accounts)
+            throw runtime_error("That report already has a different follow-up proposal");
+        id = sqlite3_column_int(existing.get(), 0);
+    } else {
+        if (step != SQLITE_DONE) throw runtime_error(sqlite3_errmsg(db.raw()));
+        Statement insert(db.raw(),
+            "INSERT INTO followup_proposals(report_id,question,task,why,accounts) VALUES(?,?,?,?,?)");
+        sqlite3_bind_int(insert.get(), 1, report_id);
+        bind_text(insert.get(), 2, question);
+        bind_text(insert.get(), 3, task);
+        bind_text(insert.get(), 4, why);
+        sqlite3_bind_int(insert.get(), 5, accounts);
+        done(db, insert.get());
+        id = static_cast<int>(sqlite3_last_insert_rowid(db.raw()));
+    }
+    transaction.commit();
+    cout << "F" << id << " saved for review\n";
+}
+
+void accept_followup(Database& db, int id, const string& reference,
+                     const string& observation, int priority, int accounts) {
+    Transaction transaction(db);
+    Statement proposal(db.raw(),
+        "SELECT f.report_id,f.question,f.task,f.why,f.state,f.review_reference,"
+        "f.reviewed_observation,f.priority,f.reviewed_accounts,f.child_work,"
+        "r.assignment_id FROM followup_proposals f JOIN worker_reports r ON r.id=f.report_id "
+        "WHERE f.id=?");
+    sqlite3_bind_int(proposal.get(), 1, id);
+    if (sqlite3_step(proposal.get()) != SQLITE_ROW)
+        throw runtime_error("Follow-up proposal was not found");
+    const string state = column_text(proposal.get(), 4);
+    if (state == "accepted") {
+        if (column_text(proposal.get(), 5) != reference ||
+            column_text(proposal.get(), 6) != observation ||
+            sqlite3_column_int(proposal.get(), 7) != priority ||
+            sqlite3_column_int(proposal.get(), 8) != accounts)
+            throw runtime_error("Follow-up was already accepted with different review settings");
+        cout << "W" << sqlite3_column_int(proposal.get(), 9) << " already queued from F" << id << '\n';
+        transaction.commit();
+        return;
+    }
+    if (state != "pending") throw runtime_error("Follow-up is no longer pending");
+    const int report = sqlite3_column_int(proposal.get(), 0);
+    const Assignment parent = require_assignment(db, sqlite3_column_int(proposal.get(), 10));
+    if (parent.state != "finished")
+        throw runtime_error("Finish the source assignment for review before accepting a follow-up");
+    const Work parent_work = require_work(db, parent.work);
+    const vector<Item> items = db.items();
+    const Item* parent_question = find_item(items, parent_work.question);
+    if (!parent_question) throw runtime_error("Source question is missing");
+    const int noted = db.add("observation", 0, "noted", observation,
+        "reviewed follow-up F" + to_string(id) + " from P" + to_string(report) + "; " + reference);
+    const int question = db.add("question", noted, "open", column_text(proposal.get(), 1));
+    const int work = queue_work_locked(db, question, priority, accounts,
+        column_text(proposal.get(), 2), column_text(proposal.get(), 3));
+    Statement links(db.raw(),
+        "INSERT OR IGNORE INTO asset_observations(asset,observation) "
+        "SELECT asset,? FROM asset_observations WHERE observation=?");
+    sqlite3_bind_int(links.get(), 1, noted);
+    sqlite3_bind_int(links.get(), 2, parent_question->parent);
+    done(db, links.get());
+    Statement update(db.raw(),
+        "UPDATE followup_proposals SET state='accepted',review_reference=?,reviewed_observation=?,"
+        "priority=?,reviewed_accounts=?,child_work=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?");
+    bind_text(update.get(), 1, reference);
+    bind_text(update.get(), 2, observation);
+    sqlite3_bind_int(update.get(), 3, priority);
+    sqlite3_bind_int(update.get(), 4, accounts);
+    sqlite3_bind_int(update.get(), 5, work);
+    sqlite3_bind_int(update.get(), 6, id);
+    done(db, update.get());
+    add_event(db, work, "followup_reviewed", "F" + to_string(id) + " from A" + to_string(parent.id));
+    add_event(db, parent.work, "followup_accepted", "F" + to_string(id) + " -> W" + to_string(work));
+    transaction.commit();
+    cout << "W" << work << " queued from F" << id << " after review\n";
+}
+
+void reject_followup(Database& db, int id, const string& reason) {
+    Transaction transaction(db);
+    Statement query(db.raw(), "SELECT state,review_reference FROM followup_proposals WHERE id=?");
+    sqlite3_bind_int(query.get(), 1, id);
+    if (sqlite3_step(query.get()) != SQLITE_ROW) throw runtime_error("Follow-up was not found");
+    if (column_text(query.get(), 0) == "rejected" && column_text(query.get(), 1) == reason) {
+        transaction.commit();
+        cout << "F" << id << " already rejected\n";
+        return;
+    }
+    if (column_text(query.get(), 0) != "pending") throw runtime_error("Follow-up is no longer pending");
+    Statement update(db.raw(),
+        "UPDATE followup_proposals SET state='rejected',review_reference=?,"
+        "reviewed_at=CURRENT_TIMESTAMP WHERE id=?");
+    bind_text(update.get(), 1, reason);
+    sqlite3_bind_int(update.get(), 2, id);
+    done(db, update.get());
+    transaction.commit();
+    cout << "F" << id << " rejected\n";
 }
 
 void print_worker_reports(Database& db, int assignment_id) {
@@ -2465,6 +2678,10 @@ void usage() {
          << "  bounty-trail broker-audit <program> <A-id>\n"
          << "  bounty-trail broker-reports <program> <A-id>\n"
          << "  bounty-trail report-promote <program> <P-id> <reviewed-observation>\n"
+         << "  bounty-trail followup-propose <program> <P-id> <question> <task> <why> <accounts-0-2>\n"
+         << "  bounty-trail followups <program> [A-id]\n"
+         << "  bounty-trail followup-accept <program> <F-id> <review-reference> <reviewed-observation> <priority-1-5> <accounts-0-2>\n"
+         << "  bounty-trail followup-reject <program> <F-id> <reason>\n"
          << "  bounty-trail broker-status <program> <A-id>\n"
          << "  bounty-trail asset-add <program> <host|route|repository|other> <locator> <source>\n"
          << "  bounty-trail assets <program>\n"
@@ -2473,7 +2690,7 @@ void usage() {
          << "  bounty-trail asset-gaps <program>\n"
          << "  bounty-trail queue <program> <Q-id> <priority-1-5> <accounts-needed-0-2> <task> <why>\n"
          << "  bounty-trail backlog <program>\n"
-         << "  bounty-trail dispatch <program> <worker> <accounts-available-0-2>\n"
+         << "  bounty-trail dispatch <program> <worker> <accounts-available-0-2> [request-key]\n"
          << "  bounty-trail packet <program> <A-id>\n"
          << "  bounty-trail finish <program> <A-id> <done|review|blocked> <summary> [evidence-reference]\n"
          << "  bounty-trail release <program> <A-id> <reason>\n"
@@ -2621,10 +2838,25 @@ int main(int argc, char* argv[]) {
             const int accounts = number_arg(argv[5], 0, 2, "accounts needed");
             cout << "W" << queue_work(db, question.id, priority, accounts,
                                       argv[6], argv[7]) << " queued\n";
+        } else if (command == "followup-propose" && argc == 8 &&
+                   valid_text(argv[4]) && valid_text(argv[5]) && valid_text(argv[6])) {
+            propose_followup(db, record_id(argv[3], 'P'), argv[4], argv[5], argv[6],
+                             number_arg(argv[7], 0, 2, "accounts needed"));
+        } else if (command == "followups" && (argc == 3 || argc == 4)) {
+            print_followups(db, argc == 4 ? record_id(argv[3], 'A') : 0);
+        } else if (command == "followup-accept" && argc == 8 &&
+                   valid_text(argv[4], 500) && valid_text(argv[5])) {
+            accept_followup(db, record_id(argv[3], 'F'), argv[4], argv[5],
+                            number_arg(argv[6], 1, 5, "priority"),
+                            number_arg(argv[7], 0, 2, "accounts needed"));
+        } else if (command == "followup-reject" && argc == 5 && valid_text(argv[4], 500)) {
+            reject_followup(db, record_id(argv[3], 'F'), argv[4]);
         } else if (command == "backlog" && argc == 3) {
             print_backlog(db, items);
-        } else if (command == "dispatch" && argc == 5 && valid_name(argv[3])) {
-            dispatch_work(db, argv[3], number_arg(argv[4], 0, 2, "accounts available"));
+        } else if (command == "dispatch" && (argc == 5 || argc == 6) && valid_name(argv[3]) &&
+                   (argc == 5 || valid_name(argv[5]))) {
+            dispatch_work(db, argv[3], number_arg(argv[4], 0, 2, "accounts available"),
+                          argc == 6 ? argv[5] : "");
         } else if (command == "packet" && argc == 4) {
             print_packet(db, items, record_id(argv[3], 'A'));
         } else if (command == "finish" && (argc == 6 || argc == 7) &&

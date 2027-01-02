@@ -30,7 +30,7 @@ def checked_model_settings(model):
     if settings is None:
         return None
     allowed = {"provider", "model", "effort", "cli_version", "cli_sha256", "max_calls",
-               "timeout", "max_reported_tokens"}
+               "timeout", "max_reported_tokens", "protocol"}
     if not isinstance(settings, dict) or set(settings) - allowed or \
             any(not isinstance(settings.get(key), str) or not settings[key]
                 for key in ("provider", "model")) or \
@@ -81,7 +81,7 @@ def result_summary(response):
     broker = response.get("broker")
     if not isinstance(broker, dict) or type(broker.get("network_request_sent")) is not bool:
         raise ProtocolError("Action outcome is uncertain; review its broker audit before continuing")
-    keys = ("allowed", "saved", "reason", "policy_version", "rule_id", "execution_mode",
+    keys = ("allowed", "saved", "report_id", "reason", "policy_version", "rule_id", "execution_mode",
             "transport_status", "http_status", "network_request_sent", "fake_transport_called",
             "body_bytes", "truncated")
     safe = {key: broker[key] for key in keys if key in broker}
@@ -350,8 +350,13 @@ def supervise(worker, model, journal, program, assignment_id, *,
         context["steps"] = deepcopy(previous) + context["steps"]
         if previous:
             context["task"]["recovered_history_sanitized"] = True
-        attempt = journal.before_model(run_id) if model_spec else None
-        usage_count = len(model.usage) if model_spec else 0
+        infer = model_spec is not None
+        if infer and hasattr(model, "needs_inference"):
+            infer = model.needs_inference(context)
+            if type(infer) is not bool:
+                raise ProtocolError("Invalid model inference schedule")
+        attempt = journal.before_model(run_id) if infer else None
+        usage_count = len(model.usage) if infer else 0
         try:
             action = model(context)
         except BaseException:
@@ -417,6 +422,13 @@ def main():
             record["model_usage"] = journal.model_usage(args.identifier)
             specification = record.pop("model_spec")
             record["model_settings"] = json.loads(specification) if specification else None
+            if args.command == "status" and journal.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_experiments'").fetchone():
+                record["research"] = {"results_unreviewed": True, "experiments": [
+                    {"number": row[0], "plan": json.loads(row[1]),
+                     "result": json.loads(row[2]) if row[2] else None}
+                    for row in journal.db.execute("SELECT ordinal,plan,result FROM research_experiments "
+                        "WHERE run_id=? ORDER BY ordinal", (args.identifier,))]}
             print(json.dumps(record))
             return
         # This operator entry point deliberately supports the tested simulated

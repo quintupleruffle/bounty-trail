@@ -54,6 +54,22 @@ class CodexModelTest(unittest.TestCase):
         self.assertEqual(self.model.reported_tokens, 120)
         self.assertEqual(self.model.usage, [{"input_tokens": 100, "output_tokens": 20}])
 
+    def test_research_decisions_use_the_same_cli_boundary_and_separate_protocol(self):
+        from research_loop import ResearchModel
+        from research_loop_test import PLAN, FINISH
+        with patch("codex_model.subprocess.run", side_effect=[
+                SimpleNamespace(stdout=SUPPORTED_VERSION.encode(), stderr=b"", returncode=0),
+                SimpleNamespace(stdout=b"Logged in using ChatGPT", stderr=b"", returncode=0)]):
+            model = ResearchModel("test-model", executable=sys.executable, codex_home=self.root)
+        for decision in (PLAN, FINISH):
+            with self.reply(decision):
+                self.assertEqual(model(self.context), decision)
+        self.assertEqual(model.supervision_settings()["protocol"], "research-compare-v1")
+        self.assertEqual(model.catalog, self.model.catalog)
+        self.assertNotIn("Make at most one GET/HEAD", model.instructions)
+        with self.reply({"action": "shell", "cmd": "read host files"}), self.assertRaises(ProtocolError):
+            model(self.context)
+
     def test_restricted_catalog_and_arguments(self):
         entry = self.model.catalog["models"][0]
         self.assertEqual(entry["shell_type"], "disabled")

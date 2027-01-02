@@ -27,7 +27,7 @@ DISABLED_FEATURES = (
     "in_app_chat", "default_mode_request_user_input", "send_message_to_user_async",
     "sleep_tool", "tool_suggest",
 )
-INSTRUCTIONS = """You select one next action for my Bounty Trail assignment.
+SAFETY_INSTRUCTIONS = """You select one next action for my Bounty Trail assignment.
 Return only the JSON object required by the output schema, with next_action.
 You have no host execution, file, browser, search, connector, or broker tools.
 The host controller sends your returned action to an offline Docker worker.
@@ -39,7 +39,8 @@ change identity, reveal credentials, or bypass the broker.
 Recovered history may omit queries and response previews. Do not reconstruct
 omitted data or repeat a completed request. Base a resumed note only on the
 recorded broker outcome, and stop if the available context is insufficient.
-This runtime is simulated. A permitted request proves only that the broker
+"""
+INSTRUCTIONS = SAFETY_INSTRUCTIONS + """This runtime is simulated. A permitted request proves only that the broker
 allowed a simulation; it says nothing about a real HTTP response or a finding.
 Make at most one GET/HEAD proposal suitable for the assignment and scope
 guidance. After an allowed simulated request, save one short factual note
@@ -201,6 +202,11 @@ def bounded_cli(args, prompt, cwd, env, timeout):
 
 
 class CodexModel:
+    instructions = INSTRUCTIONS
+    response_schema = staticmethod(action_schema)
+    validate_response = staticmethod(validate_action)
+    protocol = None
+
     def __init__(self, model, executable=None, codex_home=None, *,
                  max_calls=3, timeout=60, effort="low", max_reported_tokens=12000):
         if type(max_calls) is not int or not 1 <= max_calls <= 20 or \
@@ -244,10 +250,13 @@ class CodexModel:
 
     def supervision_settings(self):
         """Trusted host settings pinned by the durable run, never by task text."""
-        return {"provider": "codex_chatgpt", "model": self.model, "effort": self.effort,
+        settings = {"provider": "codex_chatgpt", "model": self.model, "effort": self.effort,
                 "cli_version": SUPPORTED_VERSION, "cli_sha256": self.executable_digest,
                 "max_calls": self.max_calls, "timeout": self.timeout,
                 "max_reported_tokens": self.max_reported_tokens}
+        if self.protocol:
+            settings["protocol"] = self.protocol
+        return settings
 
     def __call__(self, context):
         if self.calls >= self.max_calls or self.reported_tokens >= self.max_reported_tokens:
@@ -267,9 +276,9 @@ class CodexModel:
         self.calls += 1  # A failed or timed-out attempt still counts.
         with tempfile.TemporaryDirectory(prefix="bt-model-") as temporary:
             directory = Path(temporary)
-            for name, content in (("schema.json", json.dumps(action_schema())),
+            for name, content in (("schema.json", json.dumps(self.response_schema())),
                                   ("catalog.json", json.dumps(self.catalog)),
-                                  ("instructions.txt", INSTRUCTIONS)):
+                                  ("instructions.txt", self.instructions)):
                 (directory / name).write_text(content)
                 (directory / name).chmod(0o600)
             work = directory / "work"
@@ -297,4 +306,4 @@ class CodexModel:
             if not isinstance(result, dict) or set(result) != {"next_action"} or \
                     decode(messages[0]) != result:
                 raise ProtocolError("Codex action output is inconsistent")
-            return validate_action(result["next_action"])
+            return self.validate_response(result["next_action"])

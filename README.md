@@ -262,7 +262,50 @@ The Docker tests close and reopen the journal and launch a new container, then c
 make try-supervised-model
 ~~~
 
-The successful demonstration used request → checkpoint → resume → note → stop. It created a new model adapter and container for resume, preserved one broker request and three cumulative model attempts across two generations, and sent zero target HTTP requests. The private capability did not appear in the journal. The test uses disposable synthetic data and does not establish that the model can perform useful live bounty research. Automated reviewed follow-up scheduling and non-synthetic model runs are still outstanding.
+The successful demonstration used request → checkpoint → resume → note → stop. It created a new model adapter and container for resume, preserved one broker request and three cumulative model attempts across two generations, and sent zero target HTTP requests. The private capability did not appear in the journal. The test uses disposable synthetic data and does not establish that the model can perform useful live bounty research. The newer research runner below adds initial reviewed follow-ups; useful real-model research and non-synthetic validation remain outstanding.
+
+## Reviewed follow-ups and research loop
+
+I added a first research runner in `sandbox/research_run.py`. It starts from ready backlog work, reserves an assignment, prepares its budget and packet, starts a simulated broker and Docker worker, and collects the run for review. It uses the existing scope confirmation and supervisor. It does not import a program brief or grant live access.
+
+The separate research model schema proposes a short hypothesis, baseline and control requests, an expected status relationship, and the earlier experiment it follows. The host saves that decision, then sends baseline → control → baseline through the worker. Only the path can change; both requests must use the same origin and GET/HEAD method. Queries, credentials, headers, and bodies are unsupported in this first version. A repeated or swapped request pair is rejected before another request, and each run has an experiment limit.
+
+A stable baseline status allows an unreviewed comparison of HTTP statuses. A changed baseline status is inconclusive. Simulated responses are always inconclusive about the target. A status difference never becomes a finding or a checked test result automatically. The separately authorized live-worker library is tested with synthetic 200/404/200 fixture responses; the operator command and Codex research adapter remain simulation-only.
+
+With ready work and a current confirmed synthetic policy, I can use:
+
+~~~sh
+image=$(docker image inspect bounty-trail-worker:local --format '{{.Id}}')
+python3 sandbox/research_run.py demo researcher "$image" \
+    --model gpt-6.1-sol --context-review "my review of this synthetic context" \
+    --max-experiments 2 --max-requests 6 --per-minute 6
+~~~
+
+The command prints its run ID. `--max-steps 1` checkpoints after one worker action; repeating the command with `--resume RUN_ID` continues the saved plan with the same assignment, packet, budget, and model limits. The runner pins its settings, policy version, and C++ executable fingerprint. It uses an idempotent dispatch key so a lost CLI reply cannot reserve another task. It takes a program lock, starts one worker at a time, and refuses to take over an existing broker socket. An uncertain action still requires manual review; the runner does not replay it or automatically release its assignment.
+
+Model calls are counted when the model actually proposes a comparison or finishes. The three fixed worker requests do not each spend a model-call slot. Plans and typed finish summaries live in private research tables in `.data/runs.db`; raw prompts and response bodies are not stored there. Normal completion marks the assignment `review`, with no automatic finding or checked result.
+
+`python3 sandbox/run_supervisor.py status RUN_ID` includes the saved hypotheses, baseline/control plans, and unreviewed comparison results. That output is private research context, like the database. `followups` also shows each proposal's source note and simulated/live/legacy provenance.
+
+The model can suggest one follow-up based on its saved report. `followup-propose` stores a pending proposal without creating ready work. I can inspect and accept it explicitly:
+
+~~~sh
+./bounty-trail followups demo
+./bounty-trail followup-accept demo F1 "my review reference" \
+    "My reviewed observation from the source run" 3 0
+~~~
+
+Acceptance requires a finished source assignment and records my wording, priority, and account estimate. It creates the observation, question, queued work, asset links, and source history in one transaction. Packets include the source proposal, report, and assignment IDs. An exact retry returns the existing child work; changed review settings are rejected. `followup-reject <program> <F-id> <reason>` rejects a pending proposal. The worker has neither review command, and acceptance does not copy a budget, token, or live authorization to the child.
+
+The next runner invocation can dispatch that reviewed work if its account estimate fits `--available-accounts` (zero by default). This remains an initial status-comparison loop: semantic deduplication across runs, useful target research, richer evidence, parallel workers, and non-synthetic validation are still outstanding.
+
+~~~sh
+make test-research
+make test-research-docker
+make test-live-docker
+~~~
+
+I also ran the new operator command with the real Codex model on disposable synthetic data: two model calls (3,404 reported input tokens and 157 output tokens), one experiment, three simulated broker requests, and zero target HTTP requests. It correctly recorded an inconclusive target result and proposed no follow-up. The scripted Docker tests separately cover accepting a pending follow-up and running its child assignment. I can repeat that opt-in model check with `make try-research-model`; it uses subscription quota.
 
 ## Supervised pilot acceptance checklist
 
@@ -282,6 +325,6 @@ I use these checks to track readiness for a small, supervised GET/HEAD pilot. Th
 
 Authenticated sessions, request bodies, browser actions, and non-HTTP capabilities each need their own policy and enforcement work before I add them.
 
-The supervision item is partly implemented: durable run state, cancellation, conservative recovery, sanitized resume, and model accounting across a real-model checkpoint/resume are tested. Reviewed follow-up scheduling and non-synthetic research validation remain before I check it off.
+The supervision item is partly implemented: durable run state, cancellation, conservative recovery, sanitized resume, and model accounting across a real-model checkpoint/resume are tested. Initial reviewed follow-up scheduling and a single-worker research runner now exist. Integration around a useful real-model research run and non-synthetic validation remain before I check it off.
 
-The current Codex demonstration proposes at most one request, writes a note, and stops. Bounty Trail does not yet generate research hypotheses or controlled comparisons, schedule and supervise multiple workers, capture replayable evidence bundles, or generate finding reports. The asset and gap views support manual review; they do not select the next experiment. Run-wide deadlines, aggregate byte limits, and cancellation of an active HTTP request are also missing. No comparison of research efficiency against ARTEX has been run.
+The original Codex demonstration proposes at most one request, writes a note, and stops. The newer research loop adds typed hypotheses and controlled status comparisons. It does not yet establish useful vulnerability discovery, schedule multiple workers, capture replayable evidence bundles, or generate finding reports. The asset and gap views still support manual review. Run-wide deadlines, aggregate byte limits, and cancellation of an active HTTP request are also missing. No comparison of research efficiency against ARTEX has been run.

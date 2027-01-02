@@ -52,6 +52,13 @@ test-live-docker: test-agent-docker
 test-supervisor:
 	python3 tests/supervisor_test.py
 
+test-research: bounty-trail bounty-trail-worker
+	python3 tests/followup_test.py
+	python3 tests/research_loop_test.py
+
+test-research-docker: test-agent-docker
+	python3 tests/research_docker_test.py
+
 test-supervisor-docker: bounty-trail bounty-trail-worker
 	python3 tests/supervisor_docker_test.py
 
@@ -61,7 +68,10 @@ try-model: bounty-trail bounty-trail-worker
 try-supervised-model: bounty-trail bounty-trail-worker
 	BOUNTY_TRAIL_TRY_SUPERVISED_MODEL=1 python3 tests/try_supervised_model.py
 
+try-research-model: bounty-trail bounty-trail-worker
+	BOUNTY_TRAIL_TRY_RESEARCH_MODEL=1 python3 tests/try_research_model.py
+
 clean:
 	rm -f bounty-trail bounty-trail-worker
 
-.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model try-supervised-model test-live-contract test-live-docker test-supervisor test-supervisor-docker clean
+.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model try-supervised-model try-research-model test-live-contract test-live-docker test-supervisor test-supervisor-docker test-research test-research-docker clean
