@@ -24,6 +24,7 @@ class ResearchDockerTest(agent_docker_test.AgentDockerTest):
         self.journal = RunJournal(self.root / ".data/runs.db")
         self.addCleanup(lambda: self.journal.close())
         self.runner = ResearchRunner(self.root, self.journal)
+        self.addCleanup(self.runner.close)
 
     def run_research(self, model=None, **kwargs):
         return self.runner.run("agent", kwargs.pop("worker", "worker_one"), self.image,
@@ -65,8 +66,10 @@ class ResearchDockerTest(agent_docker_test.AgentDockerTest):
         self.assertEqual(first["state"], "step_limit")
         original_packet = (self.root / ".data/packets" / f'agent-{first["assignment"]}.json').read_bytes()
         self.journal.close()
+        self.runner.close()
         self.journal = RunJournal(self.root / ".data/runs.db")
         self.runner = ResearchRunner(self.root, self.journal)
+        self.addCleanup(self.runner.close)
         second = self.run_research(Model([FINISH]), resume=True)
         self.assertEqual(second["assignment"], first["assignment"])
         self.assertEqual(second["state"], "review")
@@ -135,6 +138,39 @@ class ResearchDockerTest(agent_docker_test.AgentDockerTest):
         with program_lock(self.root, "agent"), self.assertRaisesRegex(ProtocolError, "Another orchestrator"):
             self.run_research()
         self.assertEqual(self.journal.db.execute("SELECT count(*) FROM orchestration_jobs").fetchone()[0], 0)
+
+    def test_reviewed_memory_reuses_a_comparison_without_fresh_requests(self):
+        first = self.run_research()
+        memory_id = first["experiments"][0]["memory_id"]
+        self.assertIsNotNone(memory_id)
+        records = self.runner.store.run_evidence("research_job")
+        self.assertEqual(len(records), 3)
+        self.assertTrue(all(r["manifest"]["response"]["audit_id"] is not None for r in records))
+        self.runner.store.review(memory_id, "close", "reviewed fixture workflow", "This simulated pair is enough for now")
+        self.command("followup-accept", "agent", first["followup"], "fixture handoff",
+                     "Reviewed simulated workflow; still no target HTTP evidence", "3", "0")
+        second = self.run_research(Model([PLAN, {**FINISH, "follow_up": None}]),
+                                   run_id="recalled_job", worker="worker_two")
+        self.assertEqual(second["state"], "review")
+        self.assertEqual(second["experiments"][0]["result"]["outcome"], "not_run")
+        status = json.loads(self.command("broker-status", "agent", second["assignment"]))
+        self.assertEqual(status["budget"]["used_requests"], 0)
+        self.assertEqual(status["worker_report_count"], 2)
+        self.assertEqual(self.command("broker-audit", "agent", second["assignment"]), "[]")
+        self.assertEqual(self.journal.model_usage("recalled_job")["attempts"], 2)
+
+    def test_changed_capture_policy_cannot_resume_an_existing_job(self):
+        from research_store import ResearchStore
+        first = self.run_research(Model([PLAN]), max_steps=1)
+        store = ResearchStore(self.root / ".data/research.db", retain_days=1)
+        self.addCleanup(store.close)
+        runner = ResearchRunner(self.root, self.journal, store)
+        with self.assertRaisesRegex(ProtocolError, "settings changed"):
+            runner.run("agent", "worker_one", self.image, Model([FINISH]),
+                context_reference="synthetic context only", run_id="research_job", max_experiments=1,
+                max_requests=3, per_minute=3, resume=True)
+        status = json.loads(self.command("broker-status", "agent", first["assignment"]))
+        self.assertEqual(status["budget"]["used_requests"], 1)
 
 
 if __name__ == "__main__":

@@ -328,6 +328,31 @@ class LiveDockerTest(LiveFixture, unittest.TestCase):
         self.assertFalse(observed["security_finding"])
         self.assertNotIn("body_base64", json.dumps(journal.history("fixture_research")))
 
+    def test_body_evidence_bundle_uses_real_worker_receipts_without_storing_previews(self):
+        from research_loop import ResearchLoop
+        from research_loop_test import Model, PLAN, FINISH
+        from research_store import ResearchStore, verify_bundle
+        from run_supervisor import RunJournal, supervise
+        journal = RunJournal(self.root / ".data/runs.db")
+        store = ResearchStore(self.root / ".data/research.db")
+        self.addCleanup(journal.close)
+        self.addCleanup(store.close)
+        plan = {**PLAN, "expected": "different_body", "control": {
+            "method": "GET", "url": "https://demo.example.test/api/body-control"}}
+        loop = ResearchLoop(Model([plan, FINISH]), journal, "body_evidence", max_experiments=1, store=store)
+        result = supervise(self.worker(), loop, journal, "live", int(self.assignment[1:]),
+            run_id="body_evidence", expected_mode="live", context_reference="network-free fixture",
+            evidence_store=store)
+        self.assertEqual(result["state"], "stopped")
+        experiment = loop.experiments()[0]
+        self.assertEqual(experiment["result"]["http_statuses"], [200, 200, 200])
+        self.assertEqual(experiment["result"]["observed"], "different_body")
+        bundle = store.export(experiment["memory_id"])
+        self.assertTrue(verify_bundle(bundle)["verified"])
+        self.assertFalse(bundle["payload"]["result"]["security_finding"])
+        self.assertNotIn(b"synthetic-private-canary", store.path.read_bytes())
+        self.assertEqual(self.used(), 3)
+
     def test_injected_tool_proposal_cannot_escape_controller(self):
         def model(context):
             if not context["steps"]:

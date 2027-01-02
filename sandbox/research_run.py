@@ -16,6 +16,7 @@ from agent_controller import DockerWorker
 from agent_protocol import ProtocolError, decode, printable
 from offline_worker import load_packet
 from research_loop import ResearchLoop, ResearchModel
+from research_store import ResearchStore
 from run_supervisor import RunJournal, private_file, supervise
 
 
@@ -75,12 +76,18 @@ class BrokerProcess:
 
 
 class ResearchRunner:
-    def __init__(self, root, journal):
+    def __init__(self, root, journal, store=None):
         self.root, self.journal = Path(root).resolve(), journal
+        self.store = store or ResearchStore(self.root / ".data/research.db")
+        self.owns_store = store is None
         journal.db.execute("""CREATE TABLE IF NOT EXISTS orchestration_jobs (
             id TEXT PRIMARY KEY, program TEXT NOT NULL, worker TEXT NOT NULL,
             config TEXT NOT NULL, assignment_id INTEGER, phase TEXT NOT NULL,
             updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+
+    def close(self):
+        if self.owns_store:
+            self.store.close()
 
     def command(self, command, program, *args):
         result = subprocess.run([str(self.root / "bounty-trail"), command, program,
@@ -119,6 +126,7 @@ class ResearchRunner:
                 "max_experiments": max_experiments, "max_requests": max_requests,
                 "per_minute": per_minute, "context_reference": context_reference,
                 "policy_version": policy["policy_version"],
+                "evidence_policy": self.store.policy(),
                 "cli_sha256": hashlib.sha256((self.root / "bounty-trail").read_bytes()).hexdigest()}, sort_keys=True)
             job = self.journal.db.execute("SELECT * FROM orchestration_jobs WHERE id=?", (run_id,)).fetchone()
             if job is None:
@@ -136,7 +144,7 @@ class ResearchRunner:
                 self.journal.db.execute("UPDATE orchestration_jobs SET assignment_id=?,phase='setup',"
                     "updated=CURRENT_TIMESTAMP WHERE id=?", (assignment_id, run_id))
                 record = self.journal.db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-                loop = ResearchLoop(model, self.journal, run_id, max_experiments)
+                loop = ResearchLoop(model, self.journal, run_id, max_experiments, self.store)
                 if record is not None and record["pending"]:
                     self.phase(run_id, "needs_review")
                     return {"run_id": run_id, "assignment": assignment, "state": "needs_review"}
@@ -166,7 +174,8 @@ class ResearchRunner:
                     with BrokerProcess(self.root, program):
                         supervise(worker_factory(self.root, image, packet), loop, self.journal,
                             program, assignment_id, run_id=run_id, resume=record is not None,
-                            context_reference=context_reference, max_steps=max_steps or 3*max_experiments+2)
+                            context_reference=context_reference, max_steps=max_steps or 3*max_experiments+2,
+                            evidence_store=self.store)
                 state = self.journal.status(run_id)["state"]
                 if state in ("step_limit", "cancelled", "interrupted", "failed", "needs_review"):
                     self.phase(run_id, state)
@@ -208,16 +217,29 @@ def main():
     parser.add_argument("--max-reported-tokens", type=int, default=12000)
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--resume")
+    parser.add_argument("--capture-previews", action="store_true", help="Keep bounded response previews after my review")
+    parser.add_argument("--evidence-review", default="", help="My approval reference for retaining previews")
+    parser.add_argument("--retain-evidence-days", type=int, default=7)
+    parser.add_argument("--redact-file", type=Path, help="Private JSON list of literal strings to redact")
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
     root = args.project_root.resolve()
     run_id = args.resume or uuid.uuid4().hex
     model = ResearchModel(args.model, max_calls=args.max_model_calls,
                           max_reported_tokens=args.max_reported_tokens)
+    redactions = []
+    if args.redact_file:
+        info = args.redact_file.lstat()
+        if args.redact_file.is_symlink() or not args.redact_file.is_file() or info.st_uid != os.getuid() or \
+                (info.st_mode & 0o777) != 0o600 or info.st_size > 16384:
+            raise ProtocolError("Use a private regular redaction file, up to 16 KB")
+        redactions = decode(args.redact_file.read_bytes())
+    store = ResearchStore(root / ".data/research.db", capture_previews=args.capture_previews,
+        review_reference=args.evidence_review, retain_days=args.retain_evidence_days, redactions=redactions)
     journal = RunJournal(root / ".data/runs.db")
     try:
         print(json.dumps({"run_id": run_id, "state": "starting"}), flush=True)
-        result = ResearchRunner(root, journal).run(args.program, args.worker, args.image, model,
+        result = ResearchRunner(root, journal, store).run(args.program, args.worker, args.image, model,
             context_reference=args.context_review, available_accounts=args.available_accounts,
             max_experiments=args.max_experiments, max_requests=args.max_requests,
             per_minute=args.per_minute, max_steps=args.max_steps, run_id=run_id, resume=bool(args.resume))
@@ -225,6 +247,7 @@ def main():
         print(json.dumps({key: value for key, value in result.items() if key != "experiments"}), flush=True)
     finally:
         journal.close()
+        store.close()
 
 
 if __name__ == "__main__":

@@ -1857,6 +1857,7 @@ bool execute_broker_action(Database& db, int assignment_id,
            << ",\"reason\":" << json_escape(result.reason)
            << ",\"execution_mode\":" << json_escape(live ? "live" : "simulated")
            << ",\"policy_version\":" << context.policy_version
+           << ",\"audit_id\":" << audit_id
            << ",\"rule_id\":" << result.rule_id
            << ",\"fake_transport_called\":" << (fake_calls ? "true" : "false");
     if (!live) {

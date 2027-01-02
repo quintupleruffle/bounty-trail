@@ -56,6 +56,9 @@ test-research: bounty-trail bounty-trail-worker
 	python3 tests/followup_test.py
 	python3 tests/research_loop_test.py
 
+test-evidence:
+	python3 tests/research_store_test.py
+
 test-research-docker: test-agent-docker
 	python3 tests/research_docker_test.py
 
@@ -74,4 +77,4 @@ try-research-model: bounty-trail bounty-trail-worker
 clean:
 	rm -f bounty-trail bounty-trail-worker
 
-.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model try-supervised-model try-research-model test-live-contract test-live-docker test-supervisor test-supervisor-docker test-research test-research-docker clean
+.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model try-supervised-model try-research-model test-live-contract test-live-docker test-supervisor test-supervisor-docker test-research test-research-docker test-evidence clean

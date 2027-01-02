@@ -1,39 +1,15 @@
-"""Small status comparisons, with the broker still in charge of every request."""
+"""Small comparisons, with the broker still in charge of every request."""
 
 from copy import deepcopy
-import hashlib
 import json
-from urllib.parse import urlsplit, urlunsplit
 
-from agent_protocol import ProtocolError, printable, validate_action
+from agent_protocol import ProtocolError, printable
 from codex_model import CodexModel, SAFETY_INSTRUCTIONS
+from research_protocol import request, pair_key, compare, canonical_json, digest
+from research_store import scope_of
 
 
-PROTOCOL = "research-compare-v1"
-
-
-def request(value):
-    if not isinstance(value, dict) or set(value) != {"method", "url"}:
-        raise ProtocolError("A comparison needs one method and URL per request")
-    validate_action({"action": "request", **value})
-    raw = value["url"]
-    try:
-        parsed = urlsplit(raw)
-        host, port = parsed.hostname, parsed.port
-        if parsed.scheme not in ("https", "http") or not host or port == 0 or \
-                parsed.username is not None or parsed.password is not None or \
-                any(ch in raw for ch in ("?", "#", "%", "\\")) or \
-                any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for ch in host) or \
-                host.endswith(".") or "//" in parsed.path or \
-                any(part in (".", "..") for part in parsed.path.split("/")):
-            raise ValueError("Unsupported comparison URL")
-        default = 443 if parsed.scheme == "https" else 80
-        origin = (parsed.scheme, host, port or default)
-        authority = host + (f":{port}" if port and port != default else "")
-        canonical = urlunsplit((parsed.scheme, authority, parsed.path or "/", "", ""))
-    except ValueError as error:
-        raise ProtocolError("Use an unambiguous URL without queries or credentials") from error
-    return {"method": value["method"], "url": canonical}, origin
+PROTOCOL = "research-compare-v2"
 
 
 def validate_decision(value):
@@ -42,7 +18,7 @@ def validate_decision(value):
     if value.get("action") == "compare" and set(value) == {
             "action", "hypothesis", "baseline", "control", "expected", "based_on"}:
         if not printable(value["hypothesis"], 300) or \
-                value["expected"] not in ("same_status", "different_status") or \
+                value["expected"] not in ("same_status", "different_status", "same_body", "different_body") or \
                 type(value["based_on"]) is not int or not 0 <= value["based_on"] <= 5:
             raise ProtocolError("Invalid hypothesis or expected comparison")
         baseline, base_origin = request(value["baseline"])
@@ -75,7 +51,7 @@ def decision_schema():
     return obj({"next_action": {"anyOf": [
         obj({"action": {"type": "string", "enum": ["compare"]}, "hypothesis": text(300),
              "baseline": req, "control": req,
-             "expected": {"type": "string", "enum": ["same_status", "different_status"]},
+             "expected": {"type": "string", "enum": ["same_status", "different_status", "same_body", "different_body"]},
              "based_on": {"type": "integer", "minimum": 0, "maximum": 5}}),
         obj({"action": {"type": "string", "enum": ["finish"]}, "summary": text(400),
              "follow_up": {"anyOf": [{"type": "null"}, followup]}})]}})
@@ -87,12 +63,17 @@ class ResearchModel(CodexModel):
     validate_response = staticmethod(validate_decision)
     instructions = SAFETY_INSTRUCTIONS + """This runtime is simulated; no target HTTP is sent.
 Return a compare decision with a short testable hypothesis, baseline and control
-GET/HEAD URLs, and expected same_status or different_status. Only the path may
+GET/HEAD URLs, and expected same_status, different_status, same_body, or
+different_body. Body comparisons need complete, non-truncated captured evidence.
+Only the path may
 change. Queries, credentials, headers, bodies, and other tools are unavailable.
 Use printable ASCII text in every string.
 The host sends baseline, control, then baseline again. It checks the broker for
 each request. Use task.research for prior hypotheses and measured summaries.
 Use based_on=0 for the initial test, then cite a completed experiment number.
+task.research.memory contains scoped prior observations, not permissions or
+confirmed findings. Unreviewed or expired records cannot close a direction.
+A skipped comparison reuses reviewed history, not a fresh target response.
 Do not repeat a request pair, swap it to repeat it, or continue shallow variants
 without a concrete new observation. A status difference alone is not a finding.
 Simulations cannot establish target behavior. When the task is answered, blocked,
@@ -105,11 +86,12 @@ Do not return tool calls or claim that a follow-up is approved.
 class ResearchLoop:
     """Turn an untrusted plan into fixed worker actions and saved comparisons."""
 
-    def __init__(self, model, journal, run_id, max_experiments=2):
+    def __init__(self, model, journal, run_id, max_experiments=2, store=None):
         if type(max_experiments) is not int or not 1 <= max_experiments <= 5:
             raise ProtocolError("Use between one and five experiments")
         self.model, self.journal, self.run_id = model, journal, run_id
         self.max_experiments = max_experiments
+        self.store = store
         journal.db.executescript("""
             CREATE TABLE IF NOT EXISTS research_sessions (
                 run_id TEXT PRIMARY KEY REFERENCES runs(id), config TEXT NOT NULL, finish_json TEXT);
@@ -118,6 +100,12 @@ class ResearchLoop:
                 fingerprint TEXT NOT NULL, plan TEXT NOT NULL, start_step INTEGER NOT NULL,
                 result TEXT, PRIMARY KEY(run_id,ordinal), UNIQUE(run_id,fingerprint));
         """)
+        columns = {row[1] for row in journal.db.execute("PRAGMA table_info(research_sessions)")}
+        if "finish_step" not in columns:
+            journal.db.execute("ALTER TABLE research_sessions ADD COLUMN finish_step INTEGER")
+        columns = {row[1] for row in journal.db.execute("PRAGMA table_info(research_experiments)")}
+        if "memory_id" not in columns:
+            journal.db.execute("ALTER TABLE research_experiments ADD COLUMN memory_id INTEGER")
 
     @property
     def usage(self):
@@ -131,9 +119,9 @@ class ResearchLoop:
 
     def experiments(self):
         return [{"number": row[0], "plan": json.loads(row[1]), "start_step": row[2],
-                 "result": json.loads(row[3]) if row[3] else None}
+                 "result": json.loads(row[3]) if row[3] else None, "memory_id": row[4]}
                 for row in self.journal.db.execute(
-                    "SELECT ordinal,plan,start_step,result FROM research_experiments "
+                    "SELECT ordinal,plan,start_step,result,memory_id FROM research_experiments "
                     "WHERE run_id=? ORDER BY ordinal", (self.run_id,))]
 
     def finish_decision(self):
@@ -142,7 +130,10 @@ class ResearchLoop:
         return json.loads(row[0]) if row and row[0] else None
 
     def _refresh(self, context):
-        config = json.dumps({"protocol": PROTOCOL, "max_experiments": self.max_experiments}, sort_keys=True)
+        if self.store and context["task"].get("evidence_policy_fingerprint") != digest(self.store.policy()):
+            raise ProtocolError("The research loop and capture policy do not match")
+        config = json.dumps({"protocol": PROTOCOL, "max_experiments": self.max_experiments,
+                             "evidence_policy": self.store.policy() if self.store else None}, sort_keys=True)
         self.journal.db.execute("INSERT OR IGNORE INTO research_sessions(run_id,config) VALUES(?,?)",
                                 (self.run_id, config))
         row = self.journal.db.execute("SELECT config FROM research_sessions WHERE run_id=?",
@@ -160,27 +151,17 @@ class ResearchLoop:
                     raise ProtocolError("Research history does not match its saved plan")
             if len(receipts) >= 3:
                 result = self._compare(plan, receipts[:3], context["task"]["execution_mode"])
-                self.journal.db.execute("UPDATE research_experiments SET result=? "
+                memory_id = self.store.remember(plan, result, result["evidence_ids"]) if self.store else None
+                self.journal.db.execute("UPDATE research_experiments SET result=?,memory_id=? "
                     "WHERE run_id=? AND ordinal=? AND result IS NULL",
-                    (json.dumps(result), self.run_id, experiment["number"]))
+                    (json.dumps(result), memory_id, self.run_id, experiment["number"]))
         return self.experiments()
 
     @staticmethod
     def _compare(plan, receipts, mode):
-        statuses = [step["result"]["broker"].get("http_status") for step in receipts]
-        result = {"reviewed": False, "http_statuses": statuses, "outcome": "inconclusive",
-                  "security_finding": False}
-        if mode == "simulated":
-            result["reason"] = "Simulation only; no target HTTP response exists"
-        elif any(type(status) is not int or not 100 <= status <= 599 for status in statuses):
-            result["reason"] = "A completed HTTP status is missing"
-        elif statuses[0] != statuses[2]:
-            result["reason"] = "Baseline status changed; do not attribute the difference to the control"
-        else:
-            relation = "same_status" if statuses[0] == statuses[1] else "different_status"
-            result.update(observed=relation, outcome="expected" if relation == plan["expected"] else "unexpected",
-                          reason="HTTP status comparison only; impact is unverified")
-        return result
+        observations = [step["result"].get("evidence", step["result"]["broker"]) for step in receipts]
+        identifiers = [step["result"]["evidence"]["id"] for step in receipts if "evidence" in step["result"]]
+        return compare(plan, observations, mode, identifiers)
 
     def needs_inference(self, context):
         experiments = self._refresh(context)
@@ -196,7 +177,13 @@ class ResearchLoop:
             return {"action": "request", **req}
         finish = self.finish_decision()
         if finish is not None:
-            if context["steps"] and context["steps"][-1]["action"]["action"] == "note":
+            finish_step = self.journal.db.execute("SELECT finish_step FROM research_sessions WHERE run_id=?",
+                                                (self.run_id,)).fetchone()[0]
+            if finish_step is None:
+                raise ProtocolError("The original finish checkpoint is missing")
+            if len(context["steps"]) > finish_step:
+                if context["steps"][finish_step]["action"]["action"] != "note":
+                    raise ProtocolError("The finish report does not match its checkpoint")
                 return {"action": "stop"}
             prefix = "Simulated only; no target HTTP sent. " if context["task"]["execution_mode"] == "simulated" \
                 else "Unreviewed status comparison. "
@@ -204,25 +191,41 @@ class ResearchLoop:
         model_context = deepcopy(context)
         model_context["task"]["research"] = {"max_experiments": self.max_experiments,
             "experiments": experiments, "results_unreviewed": True, "protocol": PROTOCOL}
+        if self.store:
+            recalled = []
+            for memory in self.store.recall(scope_of(context["task"]["evidence_context"]), limit=5):
+                view = {key: memory[key] for key in ("id", "state", "expired", "invalidated", "plan", "result", "review_summary")}
+                view["latest_review"] = memory["reviews"][0] if memory["reviews"] else None
+                if len(canonical_json(recalled+[view])) > 8000:
+                    view = {"id": memory["id"], "state": memory["state"], "details_omitted": True}
+                recalled.append(view)
+            model_context["task"]["research"]["memory"] = recalled
         decision = validate_decision(self.model(model_context))
         if decision["action"] == "finish":
             if not experiments and decision["follow_up"] is not None:
                 raise ProtocolError("A follow-up needs a completed comparison first")
-            self.journal.db.execute("UPDATE research_sessions SET finish_json=? WHERE run_id=?",
-                                    (json.dumps(decision), self.run_id))
+            self.journal.db.execute("UPDATE research_sessions SET finish_json=?,finish_step=? WHERE run_id=?",
+                                    (json.dumps(decision), len(context["steps"]), self.run_id))
         else:
             if len(experiments) >= self.max_experiments:
                 raise ProtocolError("Research experiment limit reached")
             if (not experiments and decision["based_on"] != 0) or (experiments and
                     decision["based_on"] not in [item["number"] for item in experiments]):
                 raise ProtocolError("A follow-up test must cite a completed experiment")
-            fingerprint = hashlib.sha256(json.dumps([decision["baseline"]["method"], sorted([
-                decision["baseline"]["url"], decision["control"]["url"]])]).encode()).hexdigest()
+            fingerprint = pair_key(decision)
             if self.journal.db.execute("SELECT 1 FROM research_experiments WHERE run_id=? AND fingerprint=?",
                                       (self.run_id, fingerprint)).fetchone():
                 raise ProtocolError("That request pair was already tested")
+            memory = self.store.reusable(scope_of(context["task"]["evidence_context"]), decision) if self.store else None
+            recalled_result = {"outcome": "not_run", "reviewed": False, "security_finding": False,
+                "reused_memory_id": memory["id"], "evidence_ids": [], "prior_result": memory["result"],
+                "prior_plan": memory["plan"], "prior_review_reference": memory["review_reference"],
+                "reason": "Reviewed historical comparison reused; no fresh target request was made"} if memory else None
             self.journal.db.execute("INSERT INTO research_experiments "
-                "(run_id,ordinal,fingerprint,plan,start_step) VALUES(?,?,?,?,?)",
-                (self.run_id, len(experiments) + 1, fingerprint, json.dumps(decision), len(context["steps"])))
+                "(run_id,ordinal,fingerprint,plan,start_step,result,memory_id) VALUES(?,?,?,?,?,?,?)",
+                (self.run_id, len(experiments) + 1, fingerprint, json.dumps(decision), len(context["steps"]),
+                 json.dumps(recalled_result) if memory else None, memory["id"] if memory else None))
+            if memory:
+                return {"action": "note", "text": f'Reused reviewed memory M{memory["id"]}; no new HTTP request sent'}
         # The saved decision now determines the next fixed worker action.
         return self(context)

@@ -43,8 +43,14 @@ class TryResearchModel(ResearchDockerTest):
         self.assertTrue(all(row["transport_status"] == "simulated" for row in audit))
         token = (self.root / ".data/capabilities" / f'agent-{result["assignment"]}.token').read_text().strip()
         self.assertNotIn(token, (self.root / ".data/runs.db").read_bytes().decode(errors="ignore"))
+        self.assertNotIn(token, (self.root / ".data/research.db").read_bytes().decode(errors="ignore"))
+        self.assertEqual(len(self.runner.store.run_evidence(result["run_id"])), 3)
+        memories = self.runner.store.search("agent")
+        self.assertEqual(len(memories), 1)
+        self.assertEqual(memories[0]["state"], "unreviewed")
         print(json.dumps({"state": "review", "model_usage": usage, "experiments": 1,
                           "simulated_requests": 3, "target_http_requests": 0,
+                          "evidence_records": 3, "memory_observations": 1,
                           "followup_pending": result["followup"] is not None}), flush=True)
 
 

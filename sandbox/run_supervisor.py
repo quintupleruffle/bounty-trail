@@ -8,13 +8,15 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 from agent_controller import run_agent
 from agent_protocol import ProtocolError, validate_action
 from offline_worker import broker_response_state
+from private_storage import private_file
+from research_protocol import digest
+from research_store import checked_receipt
 
 
 class RunCancelled(ProtocolError):
@@ -43,23 +45,6 @@ def checked_model_settings(model):
     return deepcopy(settings)
 
 
-def private_file(path):
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    directory = path.parent.lstat()
-    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or \
-            stat.S_IMODE(directory.st_mode) != 0o700:
-        raise ProtocolError("Run journal directory must be private and owned by this user")
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        os.close(descriptor)
-    except FileExistsError:
-        pass
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or \
-            stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
-        raise ProtocolError("Run journal must be a private regular file")
-
-
 def action_summary(action):
     summary = deepcopy(validate_action(action))
     if summary["action"] == "request":
@@ -85,8 +70,11 @@ def result_summary(response):
             "transport_status", "http_status", "network_request_sent", "fake_transport_called",
             "body_bytes", "truncated")
     safe = {key: broker[key] for key in keys if key in broker}
-    return {"broker": safe, "response_content_untrusted": True,
-            "response_preview_omitted": True}
+    result = {"broker": safe, "response_content_untrusted": True,
+              "response_preview_omitted": True}
+    if "evidence" in response:
+        result["evidence"] = checked_receipt(response["evidence"])
+    return result
 
 
 class RunJournal:
@@ -98,6 +86,7 @@ class RunJournal:
         self.db.executescript("""
             PRAGMA foreign_keys=ON;
             PRAGMA trusted_schema=OFF;
+            CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY CHECK(id=1), uuid TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, program TEXT NOT NULL, assignment_id INTEGER NOT NULL,
                 packet_hash TEXT NOT NULL, execution_mode TEXT NOT NULL,
@@ -121,6 +110,8 @@ class RunJournal:
             CREATE UNIQUE INDEX IF NOT EXISTS unresolved_run_per_assignment
                 ON runs(program,assignment_id) WHERE pending=1;
         """)
+        self.db.execute("INSERT OR IGNORE INTO journal_meta(id,uuid) VALUES(1,?)", (uuid.uuid4().hex,))
+        self.identifier = self.db.execute("SELECT uuid FROM journal_meta WHERE id=1").fetchone()[0]
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(runs)")}
         if "context_reference" not in columns:
             self.db.execute("ALTER TABLE runs ADD COLUMN context_reference TEXT NOT NULL DEFAULT ''")
@@ -250,8 +241,10 @@ class RunJournal:
                 raise ProtocolError("Run is not ready for another action")
             self.db.execute("INSERT INTO run_steps(run_id,action) VALUES(?,?)",
                             (run_id, json.dumps(action_summary(action))))
+            step_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
             self.db.execute("UPDATE runs SET pending=1,updated=CURRENT_TIMESTAMP WHERE id=?", (run_id,))
             self.db.execute("COMMIT")
+            return step_id
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
@@ -314,31 +307,47 @@ class RunJournal:
 
 
 def supervise(worker, model, journal, program, assignment_id, *,
-              run_id=None, resume=False, max_steps=10, expected_mode="simulated", context_reference=""):
+              run_id=None, resume=False, max_steps=10, expected_mode="simulated", context_reference="",
+              evidence_store=None):
     run_id = run_id or uuid.uuid4().hex
     claimed = False
     previous = []
     model_spec = None
+    evidence_context = None
 
     class TrackedWorker:
         def read(self, **kwargs):
-            nonlocal claimed, previous
+            nonlocal claimed, previous, evidence_context
             task = worker.read(**kwargs)
             if task.get("execution_mode") != expected_mode:
                 raise ProtocolError("Run mode does not match the requested mode")
+            if evidence_store is not None:
+                task = {**task, "evidence_policy_fingerprint": digest(evidence_store.policy())}
             journal.claim(run_id, program, assignment_id, task, resume, context_reference, model_spec)
             claimed = True
             previous = journal.history(run_id)
+            if evidence_store is not None:
+                packet = task["packet"]
+                evidence_context = {"journal_id": journal.identifier, "run_id": run_id,
+                    "program": program, "assignment_id": assignment_id, "worker": packet["worker"],
+                    "policy_version": packet["policy_version"],
+                    "policy_fingerprint": digest(packet.get("scope_rules", [])),
+                    "execution_mode": expected_mode, "principal": "anonymous"}
+                task = {**task, "evidence_context": deepcopy(evidence_context)}
             return task
 
         def action(self, action):
-            journal.before_action(run_id, action)
+            step_id = journal.before_action(run_id, action)
+            evidence_id = evidence_store.prepare(evidence_context, step_id, action) \
+                if evidence_store is not None and action["action"] == "request" else None
             response = worker.action(action)
             if action["action"] == "stop":
                 if response.get("stopped") is not True:
                     raise ProtocolError("Worker stop outcome is uncertain")
             else:
                 broker_response_state(expected_mode, action, response.get("broker"))
+            if evidence_id:
+                response = {**response, "evidence": evidence_store.complete(evidence_id, response)}
             journal.after_action(run_id, response)
             return response
 
@@ -424,10 +433,12 @@ def main():
             record["model_settings"] = json.loads(specification) if specification else None
             if args.command == "status" and journal.db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_experiments'").fetchone():
+                columns = {row[1] for row in journal.db.execute("PRAGMA table_info(research_experiments)")}
+                memory_column = "memory_id" if "memory_id" in columns else "NULL"
                 record["research"] = {"results_unreviewed": True, "experiments": [
                     {"number": row[0], "plan": json.loads(row[1]),
-                     "result": json.loads(row[2]) if row[2] else None}
-                    for row in journal.db.execute("SELECT ordinal,plan,result FROM research_experiments "
+                     "result": json.loads(row[2]) if row[2] else None, "memory_id": row[3]}
+                    for row in journal.db.execute("SELECT ordinal,plan,result," + memory_column + " FROM research_experiments "
                         "WHERE run_id=? ORDER BY ordinal", (args.identifier,))]}
             print(json.dumps(record))
             return

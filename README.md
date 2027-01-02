@@ -268,7 +268,7 @@ The successful demonstration used request → checkpoint → resume → note →
 
 I added a first research runner in `sandbox/research_run.py`. It starts from ready backlog work, reserves an assignment, prepares its budget and packet, starts a simulated broker and Docker worker, and collects the run for review. It uses the existing scope confirmation and supervisor. It does not import a program brief or grant live access.
 
-The separate research model schema proposes a short hypothesis, baseline and control requests, an expected status relationship, and the earlier experiment it follows. The host saves that decision, then sends baseline → control → baseline through the worker. Only the path can change; both requests must use the same origin and GET/HEAD method. Queries, credentials, headers, and bodies are unsupported in this first version. A repeated or swapped request pair is rejected before another request, and each run has an experiment limit.
+The separate research model schema proposes a short hypothesis, baseline and control requests, an expected status or response-body relationship, and the earlier experiment it follows. The host saves that decision, then sends baseline → control → baseline through the worker. Only the path can change; both requests must use the same origin and GET/HEAD method. Queries, credentials, headers, and request bodies are unsupported. A repeated or swapped pair for the same measured property is rejected before another request, and each run has an experiment limit.
 
 A stable baseline status allows an unreviewed comparison of HTTP statuses. A changed baseline status is inconclusive. Simulated responses are always inconclusive about the target. A status difference never becomes a finding or a checked test result automatically. The separately authorized live-worker library is tested with synthetic 200/404/200 fixture responses; the operator command and Codex research adapter remain simulation-only.
 
@@ -297,7 +297,7 @@ The model can suggest one follow-up based on its saved report. `followup-propose
 
 Acceptance requires a finished source assignment and records my wording, priority, and account estimate. It creates the observation, question, queued work, asset links, and source history in one transaction. Packets include the source proposal, report, and assignment IDs. An exact retry returns the existing child work; changed review settings are rejected. `followup-reject <program> <F-id> <reason>` rejects a pending proposal. The worker has neither review command, and acceptance does not copy a budget, token, or live authorization to the child.
 
-The next runner invocation can dispatch that reviewed work if its account estimate fits `--available-accounts` (zero by default). This remains an initial status-comparison loop: semantic deduplication across runs, useful target research, richer evidence, parallel workers, and non-synthetic validation are still outstanding.
+The next runner invocation can dispatch that reviewed work if its account estimate fits `--available-accounts` (zero by default). The loop now also captures private evidence and reuses reviewed comparisons as described below. Semantic deduplication across different request pairs, useful live target research, parallel workers, and non-synthetic validation are still outstanding.
 
 ~~~sh
 make test-research
@@ -306,6 +306,45 @@ make test-live-docker
 ~~~
 
 I also ran the new operator command with the real Codex model on disposable synthetic data: two model calls (3,404 reported input tokens and 157 output tokens), one experiment, three simulated broker requests, and zero target HTTP requests. It correctly recorded an inconclusive target result and proposed no follow-up. The scripted Docker tests separately cover accepting a pending follow-up and running its child assignment. I can repeat that opt-in model check with `make try-research-model`; it uses subscription quota.
+
+## Evidence and research memory
+
+`sandbox/research_store.py` keeps evidence and research memory in the private `.data/research.db`, separate from the run journal and program databases. The worker never mounts this file. The runner records an evidence intent before transport, then captures the response receipt before completing the journal step. A failure to prepare evidence prevents the request; a lost receipt after sending leaves the run uncertain for review.
+
+Each captured request records its program, assignment, worker, policy version/rule fingerprint, execution mode, anonymous identity, request, broker audit ID, HTTP status, peer IP, response size, truncation, and body digest when available. The current identity is explicitly anonymous because target sessions are still unsupported. The default stores metadata and digests only. The run journal stores compact evidence references and keeps response bodies out of its history.
+
+The loop can compare `same_body` or `different_body` when all three bounded responses are complete. A truncated response or changed baseline body makes that comparison inconclusive. Comparing equal statuses or bodies does not establish that a target is secure, and a difference does not establish impact.
+
+Preview retention is explicit: `--capture-previews` requires `--evidence-review`, and `--retain-evidence-days` sets a period from 1 to 30 days. `--redact-file` accepts a private JSON list of literal strings to replace before storage. Captures stay bounded to 4 KB; the raw-body digest and the stored, possibly redacted preview have separate checksums. Literal replacement is limited to the supplied strings, so I still need to review what data can be retained. The operator remains simulation-only; these options do not grant live access. Actual response capture is exercised through the separately authorized worker library and network-free fixtures.
+
+Expired previews are removed when the store opens or when I run `research_data.py prune`. Metadata, digests, and review history remain as historical records. A memory entry can suppress a repeat for at most seven days, or until its evidence expires if that is sooner.
+
+I use the printed memory and evidence IDs in these commands:
+
+~~~sh
+python3 sandbox/research_data.py evidence RUN_ID
+python3 sandbox/research_data.py memory demo --query "export"
+python3 sandbox/research_data.py review M1 close "my review reference" \
+    "This exact comparison is enough for now"
+python3 sandbox/research_data.py export M1 .data/evidence_exports/M1.json
+python3 sandbox/research_data.py verify .data/evidence_exports/M1.json
+~~~
+
+Exports leave existing files alone and create owner-only files. Previews are omitted unless I explicitly pass `--include-previews`. A bundle labels baseline, control, and repeated-baseline evidence, includes their lineage/checksums, and can recompute the recorded comparison offline. Verification sends no requests and checks the recorded data's internal consistency. Live reproduction and impact validation remain separate work.
+
+Completed comparisons first enter memory as `unreviewed`. Search and model context keep their provenance and review state. Only an explicit `close` review can suppress a later comparison of the same request pair and measured property, under the same program, policy version/rules, mode, and identity. The later run records `not_run` and the prior memory reference, rather than claiming a fresh response. Closing a simulated comparison can only suppress the same simulated check. `keep_open` and `reject` record other review decisions; model output has no review tool.
+
+To reopen a closed comparison, `research_data.py reopen M1 EVIDENCE_ID <reference> <summary>` requires fresh, matching evidence that changes the measured condition. This invalidates the old closure and keeps its review history. Expired evidence also stops reuse. The initial memory system handles exact scoped comparisons and text search; broader semantic research memory is still unfinished.
+
+The research protocol is now `research-compare-v2`. Its capture policy and store identity are pinned across resume. Existing records remain readable; older in-progress runs cannot silently change protocols or capture settings.
+
+The updated synthetic model trial passed with two model calls, three simulated requests, three evidence records, one unreviewed memory observation, and zero target HTTP requests. Docker tests separately verify that an explicitly reviewed comparison can be reused by a later run without fresh requests. Those are workflow checks; live vulnerability research and replay remain outstanding.
+
+~~~sh
+make test-evidence
+make test-research-docker
+make test-live-docker
+~~~
 
 ## Supervised pilot acceptance checklist
 
@@ -327,4 +366,4 @@ Authenticated sessions, request bodies, browser actions, and non-HTTP capabiliti
 
 The supervision item is partly implemented: durable run state, cancellation, conservative recovery, sanitized resume, and model accounting across a real-model checkpoint/resume are tested. Initial reviewed follow-up scheduling and a single-worker research runner now exist. Integration around a useful real-model research run and non-synthetic validation remain before I check it off.
 
-The original Codex demonstration proposes at most one request, writes a note, and stops. The newer research loop adds typed hypotheses and controlled status comparisons. It does not yet establish useful vulnerability discovery, schedule multiple workers, capture replayable evidence bundles, or generate finding reports. The asset and gap views still support manual review. Run-wide deadlines, aggregate byte limits, and cancellation of an active HTTP request are also missing. No comparison of research efficiency against ARTEX has been run.
+The original Codex demonstration proposes at most one request, writes a note, and stops. The newer research loop adds typed hypotheses, controlled status/body comparisons, offline evidence bundles, and reviewed memory reuse. It does not yet establish useful vulnerability discovery, schedule multiple workers, replay a finding against a target, or generate finding reports. Run-wide deadlines, aggregate byte limits, and cancellation of an active HTTP request are also missing. No comparison of research efficiency against ARTEX has been run.
