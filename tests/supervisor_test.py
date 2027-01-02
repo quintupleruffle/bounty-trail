@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,7 @@ class Worker:
         if action["action"] == "stop":
             return {"stopped": True}
         return {"broker": {"allowed": True, "network_request_sent": False,
+                            "saved": True,
                             "execution_mode": "simulated", "body_base64": "DO NOT PERSIST"},
                 "response_content_untrusted": True}
 
@@ -167,6 +169,117 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(action_summary(action)["url"], "<invalid>")
         action["url"] = "https://demo.example.test/api?q=secret#fragment"
         self.assertEqual(action_summary(action)["url"], "https://demo.example.test/api")
+
+    def test_model_call_limit_and_usage_survive_adapter_restart(self):
+        first = self.run_loop(Worker(), MeteredModel(), max_steps=1)
+        self.assertEqual(first["state"], "step_limit")
+        fresh_model = MeteredModel()
+        worker = Worker()
+        second = self.run_loop(worker, fresh_model, resume=True, max_steps=2)
+        self.assertEqual(second["state"], "stopped")
+        self.assertEqual(second["model_usage"], {"attempts": 3, "input_tokens": 30,
+                                               "output_tokens": 6, "unknown_usage_attempts": 0})
+        self.assertEqual([item["action"] for item in worker.actions], ["note", "stop"])
+        self.assertEqual(len(fresh_model.usage), 2)
+
+    def test_changed_model_limits_cannot_reset_resumed_budget(self):
+        self.run_loop(Worker(), MeteredModel(), max_steps=1)
+        for model in (MeteredModel(max_calls=4), MeteredModel(name="different-model")):
+            with self.subTest(spec=model.supervision_settings()), self.assertRaisesRegex(
+                    ProtocolError, "model settings"):
+                self.run_loop(Worker(), model, resume=True)
+            self.assertEqual(model.usage, [])
+
+    def test_unknown_failed_model_attempt_still_consumes_call(self):
+        model = MeteredModel(max_calls=1)
+        model.fail = True
+        with self.assertRaises(TimeoutError):
+            self.run_loop(Worker(), model)
+        restarted = MeteredModel(max_calls=1)
+        worker = Worker()
+        result = self.run_loop(worker, restarted, resume=True)
+        self.assertEqual(result["state"], "model_limit")
+        self.assertEqual(result["model_usage"]["attempts"], 1)
+        self.assertEqual(result["model_usage"]["unknown_usage_attempts"], 1)
+        self.assertEqual(restarted.usage, [])
+        self.assertEqual(worker.actions, [])
+
+    def test_reported_token_threshold_blocks_another_model_call(self):
+        model = MeteredModel(max_reported_tokens=10)
+        result = self.run_loop(Worker(), model)
+        self.assertEqual(result["state"], "model_limit")
+        self.assertEqual(len(model.usage), 1)
+        self.assertEqual(result["model_usage"]["input_tokens"], 10)
+
+    def test_attempt_record_failure_prevents_real_model_start(self):
+        model = MeteredModel()
+        with patch.object(self.journal, "before_model", side_effect=sqlite3.OperationalError("full")), \
+                self.assertRaises(sqlite3.OperationalError):
+            self.run_loop(Worker(), model)
+        self.assertEqual(model.usage, [])
+
+    def test_completed_model_call_is_accounted_even_when_cancelled(self):
+        model = MeteredModel()
+        model.after_call = lambda: self.journal.cancel("run1")
+        worker = Worker()
+        result = self.run_loop(worker, model)
+        self.assertEqual(result["state"], "cancelled")
+        self.assertEqual(self.journal.model_usage("run1")["attempts"], 1)
+        self.assertEqual(self.journal.model_usage("run1")["input_tokens"], 10)
+        self.assertEqual(worker.actions, [])
+
+    def test_invalid_adapter_metadata_closes_worker_before_inference(self):
+        model = MeteredModel()
+        worker = Worker()
+        with patch.object(model, "supervision_settings", return_value={"api_key": "synthetic-secret"}), \
+                self.assertRaisesRegex(ProtocolError, "model settings"):
+            self.run_loop(worker, model)
+        self.assertTrue(worker.closed)
+        self.assertEqual(model.usage, [])
+        self.assertEqual(self.journal.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+
+    def test_changed_context_review_cannot_resume_model_run(self):
+        self.run_loop(Worker(), MeteredModel(), max_steps=1, context_reference="original review")
+        model = MeteredModel()
+        with self.assertRaisesRegex(ProtocolError, "review reference"):
+            self.run_loop(Worker(), model, resume=True, context_reference="another review")
+        self.assertEqual(model.usage, [])
+
+    def test_operator_status_reports_persistent_model_accounting(self):
+        self.run_loop(Worker(), MeteredModel(), max_steps=1)
+        script = Path(__file__).resolve().parent.parent / "sandbox" / "run_supervisor.py"
+        output = subprocess.check_output([sys.executable, str(script), "status", "run1",
+                                          "--journal", str(self.path)], text=True)
+        status = json.loads(output)
+        self.assertEqual(status["state"], "step_limit")
+        self.assertEqual(status["model_settings"]["model"], "fixture-model")
+        self.assertEqual(status["model_usage"]["attempts"], 1)
+        self.assertEqual(status["model_usage"]["input_tokens"], 10)
+        self.assertNotIn("model_spec", status)
+
+
+class MeteredModel:
+    """A deterministic adapter with the same supervision contract as CodexModel."""
+    def __init__(self, max_calls=3, max_reported_tokens=1000, name="fixture-model"):
+        self.max_calls, self.max_reported_tokens, self.name = max_calls, max_reported_tokens, name
+        self.usage = []
+        self.fail = False
+        self.after_call = lambda: None
+
+    def supervision_settings(self):
+        return {"provider": "local_fixture", "model": self.name, "max_calls": self.max_calls,
+                "max_reported_tokens": self.max_reported_tokens}
+
+    def __call__(self, context):
+        if self.fail:
+            raise TimeoutError("Synthetic model timeout with unknown usage")
+        self.usage.append({"input_tokens": 10, "output_tokens": 2})
+        self.after_call()
+        if not context["steps"]:
+            return REQUEST
+        if context["steps"][-1]["action"]["action"] == "request":
+            return {"action": "note", "text": "Simulated only"}
+        return {"action": "stop"}
 
 
 if __name__ == "__main__":

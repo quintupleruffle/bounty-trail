@@ -120,7 +120,7 @@ I also started a one-action local socket server with `broker-serve-once <program
 
 `broker-serve <program> <max-actions> [idle-seconds]` keeps that socket open for several proposals, up to 100. It checks the assignment, capability, policy, and budget again for each one. Denied proposals count toward the server's action limit but do not spend the request budget. The server closes after the limit or an idle period; that period is 60 seconds by default and can be set as high as 300. This is still a local simulation with no HTTP requests.
 
-I started a separate read-only HTTP transport in `http_transport.cpp`. It accepts GET and HEAD, resolves and pins a public IPv4 address, checks the socket destination before connecting, refuses redirects and proxies, checks TLS, and caps response size and time. A larger response keeps a bounded preview and marks it as truncated. It doesn't support IPv6, cookies, or login flows yet.
+I started a separate read-only HTTP transport in `http_transport.cpp`. It accepts GET and HEAD, resolves and pins a public IPv4 address, checks the socket destination before connecting, refuses redirects and proxies, checks TLS, and caps response size and libcurl transfer time. The synchronous DNS lookup happens before that transfer deadline; there is no deadline covering the entire request yet. A larger response keeps a bounded preview and marks it as truncated. It doesn't support IPv6, cookies, or login flows yet.
 
 `broker-serve-live <program> <max-actions> [idle-seconds]` is the separate live path. In addition to the assignment, scope, review, and budget checks, it requires an explicitly issued live authorization and its separate token. Unmarked requests and simulated-only requests cannot invoke live transport. The worker gets the status and up to 4 KB of the response as base64; the database records the outcome without storing the body. A failed transport still uses one budget slot because I cannot always tell whether the request reached the server. I tested GET, HEAD, redirects, response limits, and proxy settings with a local HTTP fixture, and tested that live mode rejects a private address before HTTP. I have not sent a bounty request.
 
@@ -240,6 +240,12 @@ python3 sandbox/run_supervisor.py cancel RUN_ID
 python3 sandbox/run_supervisor.py recover RUN_ID
 ~~~
 
+For the real Codex adapter, the journal also records an inference attempt **before** starting the CLI. It keeps completed or failed attempt state and any reported input/output token counts. A failed call with unknown usage still consumes a call slot. A journal-write failure stops inference before it starts. The journal stores accounting metadata, not model prompts, reasoning, or raw response text.
+
+`--max-steps` bounds the actions in this invocation; `--max-model-calls` sets the overall run's model-call limit (three by default). `--max-reported-tokens` sets the reported-token threshold (12,000 by default). These limits survive closing and reopening the process. Resume must use the same model, reasoning effort, CLI version/executable fingerprint, timeout, limits, task packet, and context-review reference. Changing them cannot extend an existing run. A completed call can cross the token threshold; missing usage remains explicitly unknown. These are local CLI-call and reported-token controls, not a hard dollar cap or a global account budget.
+
+For example, I can checkpoint after one action with `--max-steps 1 --max-model-calls 3`, then repeat the same `start` command with `--resume RUN_ID --max-steps 2 --max-model-calls 3`. The second invocation has at most the two remaining model calls. If the durable limit is exhausted, the supervisor stops with `model_limit` before another inference attempt. An older run without matching model-accounting settings cannot silently acquire a new model adapter during resume. `--project-root` selects an explicit checkout for the operator command; task content cannot change that path.
+
 Cancellation is cooperative: it is checked around model calls and before each action. It cannot retract an action already recorded for sending or cancel an in-flight HTTP request. Recovery refuses while the recorded owner process still exists. A safe interrupted, failed, cancelled, or step-limited run can be resumed by repeating `start` with `--resume RUN_ID`, the same task packet and context-review reference. The model receives completed historical summaries; the supervisor never automatically replays them.
 
 If a process disappears after an action was recorded but before its receipt was durably saved, the run becomes `needs_review`. The supervisor blocks both resuming that run and starting another run for the same assignment. I review its broker audit, finish the assignment for review, and use a fresh assignment for further work. There is no automatic reconciliation of an uncertain request. Run IDs and journals do not grant or reset broker permissions.
@@ -249,11 +255,18 @@ make test-supervisor
 make test-supervisor-docker
 ~~~
 
-The Docker tests close and reopen the journal and launch a new container, then continue from one prior simulated request without sending it again. A second test cancels during a scripted model call and confirms no broker action occurs. Automated reviewed follow-up scheduling and a full supervised real-model research run are still outstanding.
+The Docker tests close and reopen the journal and launch a new container, then continue from one prior simulated request without sending it again. A second test cancels during a scripted model call and confirms no broker action occurs. I also tested the real model through the operator command in two separate supervisor processes:
 
-## Acceptance checklist
+~~~sh
+# Uses subscription quota: three real model calls, synthetic task and fake broker
+make try-supervised-model
+~~~
 
-I use these checks instead of an overall completion percentage:
+The successful demonstration used request → checkpoint → resume → note → stop. It created a new model adapter and container for resume, preserved one broker request and three cumulative model attempts across two generations, and sent zero target HTTP requests. The private capability did not appear in the journal. The test uses disposable synthetic data and does not establish that the model can perform useful live bounty research. Automated reviewed follow-up scheduling and non-synthetic model runs are still outstanding.
+
+## Supervised pilot acceptance checklist
+
+I use these checks to track readiness for a small, supervised GET/HEAD pilot. The items differ in size, so a count of completed items is not an effort estimate or a measure of research efficiency compared with ARTEX:
 
 - [x] Keep linked research records, an account-estimate backlog, and transactional assignment reservations.
 - [x] Check current scope, review, capability, assignment, budgets, and audit writes before broker transport.
@@ -265,8 +278,10 @@ I use these checks instead of an overall completion percentage:
 - [ ] Add durable run supervision, cancellation, failure recovery, and reviewed follow-up scheduling around real model runs.
 - [x] Define a separate live-worker capability and packet contract, then test it with injected response content and revocation. Keep offline packets rejected by live transport.
 - [ ] Review an actual program's exact routes, exclusions, account requirements, identification headers, permitted test categories, and stop conditions before preparing its policy.
-- [ ] Complete a small live pilot with a reviewed policy and bounded requests, and manually verify any lead before writing a report.
+- [ ] Connect a reviewed model/controller to the separate live-worker path, complete a small live pilot with a reviewed policy and bounded requests, and manually verify any lead before writing a report.
 
 Authenticated sessions, request bodies, browser actions, and non-HTTP capabilities each need their own policy and enforcement work before I add them.
 
-The supervision item is partly implemented: durable run state, cancellation, conservative recovery, and sanitized resume are tested. Reviewed follow-up scheduling and integration around a full real-model run remain before I check it off.
+The supervision item is partly implemented: durable run state, cancellation, conservative recovery, sanitized resume, and model accounting across a real-model checkpoint/resume are tested. Reviewed follow-up scheduling and non-synthetic research validation remain before I check it off.
+
+The current Codex demonstration proposes at most one request, writes a note, and stops. Bounty Trail does not yet generate research hypotheses or controlled comparisons, schedule and supervise multiple workers, capture replayable evidence bundles, or generate finding reports. The asset and gap views support manual review; they do not select the next experiment. Run-wide deadlines, aggregate byte limits, and cancellation of an active HTTP request are also missing. No comparison of research efficiency against ARTEX has been run.

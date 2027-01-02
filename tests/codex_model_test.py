@@ -68,6 +68,16 @@ class CodexModelTest(unittest.TestCase):
         self.assertIn('approval_policy="never"', args)
         self.assertIn('model_provider="openai"', args)
 
+    def test_supervision_settings_pin_identity_and_limits_without_credentials(self):
+        settings = self.model.supervision_settings()
+        self.assertEqual(settings["provider"], "codex_chatgpt")
+        self.assertEqual(settings["model"], "test-model")
+        self.assertEqual(settings["cli_version"], SUPPORTED_VERSION)
+        self.assertRegex(settings["cli_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(settings["max_calls"], self.model.max_calls)
+        self.assertEqual(settings["max_reported_tokens"], self.model.max_reported_tokens)
+        self.assertNotIn("capability", json.dumps(settings))
+
     def test_environment_does_not_forward_secrets_or_remote_executor(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-key",
                                      "CODEX_API_KEY": "synthetic-key",

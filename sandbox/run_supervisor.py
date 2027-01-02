@@ -21,6 +21,28 @@ class RunCancelled(ProtocolError):
     pass
 
 
+class ModelLimitReached(ProtocolError):
+    pass
+
+
+def checked_model_settings(model):
+    settings = model.supervision_settings() if hasattr(model, "supervision_settings") else None
+    if settings is None:
+        return None
+    allowed = {"provider", "model", "effort", "cli_version", "cli_sha256", "max_calls",
+               "timeout", "max_reported_tokens"}
+    if not isinstance(settings, dict) or set(settings) - allowed or \
+            any(not isinstance(settings.get(key), str) or not settings[key]
+                for key in ("provider", "model")) or \
+            type(settings.get("max_calls")) is not int or not 1 <= settings["max_calls"] <= 20 or \
+            type(settings.get("max_reported_tokens")) is not int or \
+            not 1 <= settings["max_reported_tokens"] <= 100000:
+        raise ProtocolError("Invalid supervised model settings")
+    # The model supplies only these accounting settings through trusted host
+    # code. Task content cannot add environment variables, credentials, or tools.
+    return deepcopy(settings)
+
+
 def private_file(path):
     path.parent.mkdir(mode=0o700, exist_ok=True)
     directory = path.parent.lstat()
@@ -90,10 +112,20 @@ class RunJournal:
                 id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
                 action TEXT NOT NULL, result TEXT,
                 created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS model_attempts (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+                generation INTEGER NOT NULL, state TEXT NOT NULL,
+                input_tokens INTEGER, output_tokens INTEGER,
+                created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished TEXT);
+            CREATE UNIQUE INDEX IF NOT EXISTS unresolved_run_per_assignment
+                ON runs(program,assignment_id) WHERE pending=1;
         """)
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(runs)")}
         if "context_reference" not in columns:
             self.db.execute("ALTER TABLE runs ADD COLUMN context_reference TEXT NOT NULL DEFAULT ''")
+        if "model_spec" not in columns:
+            self.db.execute("ALTER TABLE runs ADD COLUMN model_spec TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         self.db.close()
@@ -110,7 +142,7 @@ class RunJournal:
                     "SELECT action,result FROM run_steps WHERE run_id=? AND result IS NOT NULL ORDER BY id",
                     (run_id,))]
 
-    def claim(self, run_id, program, assignment_id, task, resume, context_reference=""):
+    def claim(self, run_id, program, assignment_id, task, resume, context_reference="", model_spec=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", program) or \
                 type(assignment_id) is not int or assignment_id < 1:
             raise ProtocolError("Invalid run assignment")
@@ -124,6 +156,7 @@ class RunJournal:
             raise ProtocolError("Invalid run execution mode")
         digest = hashlib.sha256(json.dumps(task, sort_keys=True,
                                            separators=(",", ":")).encode()).hexdigest()
+        spec_text = json.dumps(model_spec, sort_keys=True, separators=(",", ":")) if model_spec else ""
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -131,8 +164,9 @@ class RunJournal:
                 if resume:
                     raise ProtocolError("Run was not found")
                 self.db.execute("INSERT INTO runs(id,program,assignment_id,packet_hash,execution_mode,"
-                                "context_reference,state,owner_pid) VALUES(?,?,?,?,?,?,'running',?)",
-                                (run_id, program, assignment_id, digest, mode, context_reference, os.getpid()))
+                                "context_reference,model_spec,state,owner_pid) VALUES(?,?,?,?,?,?,?,'running',?)",
+                                (run_id, program, assignment_id, digest, mode, context_reference,
+                                 spec_text, os.getpid()))
             else:
                 if not resume or row["state"] not in ("step_limit", "failed", "interrupted", "cancelled"):
                     raise ProtocolError("Run is active or terminal; it cannot be resumed")
@@ -143,6 +177,10 @@ class RunJournal:
                     raise ProtocolError("Run packet changed; create and review a new assignment")
                 if row["context_reference"] != context_reference:
                     raise ProtocolError("Run context-review reference changed")
+                if row["model_spec"] != spec_text:
+                    raise ProtocolError("Run model settings or limits changed")
+                self.db.execute("UPDATE model_attempts SET state='interrupted',finished=CURRENT_TIMESTAMP "
+                                "WHERE run_id=? AND state='started'", (run_id,))
                 self.db.execute("UPDATE runs SET state='running',owner_pid=?,generation=generation+1,"
                                 "updated=CURRENT_TIMESTAMP WHERE id=?", (os.getpid(), run_id))
             self.db.execute("COMMIT")
@@ -153,6 +191,55 @@ class RunJournal:
     def check_cancelled(self, run_id):
         if self.status(run_id)["state"] == "cancel_requested":
             raise RunCancelled("Run cancellation requested")
+
+    def model_usage(self, run_id):
+        self.status(run_id)
+        row = self.db.execute("SELECT count(*),COALESCE(sum(input_tokens),0),"
+                              "COALESCE(sum(output_tokens),0),"
+                              "COALESCE(sum(input_tokens IS NULL OR output_tokens IS NULL),0) "
+                              "FROM model_attempts WHERE run_id=?", (run_id,)).fetchone()
+        return {"attempts": row[0], "input_tokens": row[1], "output_tokens": row[2],
+                "unknown_usage_attempts": row[3]}
+
+    def before_model(self, run_id):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.check_cancelled(run_id)
+            row = self.status(run_id)
+            if row["state"] != "running" or row["owner_pid"] != os.getpid() or row["pending"]:
+                raise ProtocolError("Run is not ready for inference")
+            spec = json.loads(row["model_spec"])
+            usage = self.model_usage(run_id)
+            if usage["attempts"] >= spec["max_calls"] or \
+                    usage["input_tokens"] + usage["output_tokens"] >= spec["max_reported_tokens"]:
+                raise ModelLimitReached("Durable model-call or reported-token limit reached")
+            self.db.execute("INSERT INTO model_attempts(run_id,generation,state) VALUES(?,?,'started')",
+                            (run_id, row["generation"]))
+            attempt = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            self.db.execute("COMMIT")
+            return attempt
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def after_model(self, run_id, attempt, usage, succeeded):
+        tokens = (None, None)
+        if isinstance(usage, dict) and all(type(usage.get(key)) is int and usage[key] >= 0
+                                          for key in ("input_tokens", "output_tokens")):
+            tokens = (usage["input_tokens"], usage["output_tokens"])
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.status(run_id)
+            self.db.execute("UPDATE model_attempts SET state=?,input_tokens=?,output_tokens=?,"
+                            "finished=CURRENT_TIMESTAMP WHERE id=? AND run_id=? AND generation=? "
+                            "AND state='started'", ("completed" if succeeded else "failed", *tokens,
+                                                   attempt, run_id, row["generation"]))
+            if self.db.execute("SELECT changes()").fetchone()[0] != 1:
+                raise ProtocolError("Model attempt receipt is missing or stale")
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def before_action(self, run_id, action):
         self.db.execute("BEGIN IMMEDIATE")
@@ -216,6 +303,8 @@ class RunJournal:
             else:
                 raise ProtocolError("Run owner still exists; request cancellation first")
             state = "needs_review" if row["pending"] else "interrupted"
+            self.db.execute("UPDATE model_attempts SET state='interrupted',finished=CURRENT_TIMESTAMP "
+                            "WHERE run_id=? AND state='started'", (run_id,))
             self.db.execute("UPDATE runs SET state=?,updated=CURRENT_TIMESTAMP WHERE id=?", (state, run_id))
             self.db.execute("COMMIT")
             return self.status(run_id)
@@ -229,6 +318,7 @@ def supervise(worker, model, journal, program, assignment_id, *,
     run_id = run_id or uuid.uuid4().hex
     claimed = False
     previous = []
+    model_spec = None
 
     class TrackedWorker:
         def read(self, **kwargs):
@@ -236,7 +326,7 @@ def supervise(worker, model, journal, program, assignment_id, *,
             task = worker.read(**kwargs)
             if task.get("execution_mode") != expected_mode:
                 raise ProtocolError("Run mode does not match the requested mode")
-            journal.claim(run_id, program, assignment_id, task, resume, context_reference)
+            journal.claim(run_id, program, assignment_id, task, resume, context_reference, model_spec)
             claimed = True
             previous = journal.history(run_id)
             return task
@@ -260,21 +350,40 @@ def supervise(worker, model, journal, program, assignment_id, *,
         context["steps"] = deepcopy(previous) + context["steps"]
         if previous:
             context["task"]["recovered_history_sanitized"] = True
-        action = model(context)
+        attempt = journal.before_model(run_id) if model_spec else None
+        usage_count = len(model.usage) if model_spec else 0
+        try:
+            action = model(context)
+        except BaseException:
+            if attempt is not None:
+                usage = model.usage[-1] if len(model.usage) > usage_count else None
+                journal.after_model(run_id, attempt, usage, False)
+            raise
+        if attempt is not None:
+            usage = model.usage[-1] if len(model.usage) > usage_count else None
+            journal.after_model(run_id, attempt, usage, True)
         journal.check_cancelled(run_id)
         return action
 
     try:
+        model_spec = checked_model_settings(model)
         result = run_agent(TrackedWorker(), tracked_model, max_steps=max_steps,
                            expected_mode=expected_mode)
         result["run_id"] = run_id
         result["state"] = journal.finish(run_id, result["state"])
+        if model_spec:
+            result["model_usage"] = journal.model_usage(run_id)
         return result
     except RunCancelled:
         return {"run_id": run_id, "state": journal.finish(run_id, "cancelled")}
+    except ModelLimitReached:
+        return {"run_id": run_id, "state": journal.finish(run_id, "model_limit"),
+                "model_usage": journal.model_usage(run_id)}
     except BaseException:
         if claimed:
             journal.finish(run_id, "failed")
+        else:
+            worker.close()
         raise
 
 
@@ -289,6 +398,9 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--context-review", help="My reference for approving this context to the model")
     parser.add_argument("--max-steps", type=int, default=3)
+    parser.add_argument("--max-model-calls", type=int, default=3)
+    parser.add_argument("--max-reported-tokens", type=int, default=12000)
+    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
     if args.command == "start":
         if not args.assignment or not re.fullmatch(r"A[1-9][0-9]{0,8}", args.assignment) or \
@@ -301,24 +413,29 @@ def main():
     journal = RunJournal(args.journal)
     try:
         if args.command != "start":
-            print(json.dumps(getattr(journal, args.command)(args.identifier)))
+            record = getattr(journal, args.command)(args.identifier)
+            record["model_usage"] = journal.model_usage(args.identifier)
+            specification = record.pop("model_spec")
+            record["model_settings"] = json.loads(specification) if specification else None
+            print(json.dumps(record))
             return
         # This operator entry point deliberately supports the tested simulated
         # Codex adapter only. The library can supervise separately authorized
         # live workers; no general-purpose live model is enabled here.
         from agent_controller import DockerWorker
         from codex_model import CodexModel
-        root = Path(__file__).resolve().parent.parent
+        root = args.project_root.resolve()
         packet = root / ".data" / "packets" / f"{args.identifier}-{args.assignment}.json"
-        model = CodexModel(args.model, max_calls=args.max_steps)
+        model = CodexModel(args.model, max_calls=args.max_model_calls,
+                           max_reported_tokens=args.max_reported_tokens)
         run_id = args.resume or uuid.uuid4().hex
         print(json.dumps({"run_id": run_id, "state": "starting"}), flush=True)
         result = supervise(DockerWorker(root, args.image, packet), model, journal,
                            args.identifier, int(args.assignment[1:]), run_id=run_id,
                            resume=bool(args.resume), max_steps=args.max_steps,
                            context_reference=args.context_review)
-        print(json.dumps({"run_id": run_id, "state": result["state"], "model_calls": model.calls,
-                          "model_usage": model.usage}), flush=True)
+        print(json.dumps({"run_id": run_id, "state": result["state"], "model_calls_this_session": model.calls,
+                          "model_usage": journal.model_usage(run_id)}), flush=True)
     finally:
         journal.close()
 

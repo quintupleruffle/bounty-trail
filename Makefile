@@ -58,7 +58,10 @@ test-supervisor-docker: bounty-trail bounty-trail-worker
 try-model: bounty-trail bounty-trail-worker
 	BOUNTY_TRAIL_TRY_MODEL=1 python3 tests/try_codex_model.py
 
+try-supervised-model: bounty-trail bounty-trail-worker
+	BOUNTY_TRAIL_TRY_SUPERVISED_MODEL=1 python3 tests/try_supervised_model.py
+
 clean:
 	rm -f bounty-trail bounty-trail-worker
 
-.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model test-live-contract test-live-docker test-supervisor test-supervisor-docker clean
+.PHONY: all test test-mcp test-docker test-agent test-agent-docker test-model test-model-cli try-model try-supervised-model test-live-contract test-live-docker test-supervisor test-supervisor-docker clean
